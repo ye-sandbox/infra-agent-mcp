@@ -1,0 +1,170 @@
+# infra-agent-mcp
+
+**Servidor FastMCP** e **dispatcher SSH `ForceCommand`** com privilégio mínimo para que agentes de IA inspecionem e operem hosts Linux e Docker com segurança.
+
+**[English](README.md)** | **[Português (Brasil)](README.pt-br.md)**
+
+![Python 3.11+](https://img.shields.io/badge/python-%3E%3D3.11-blue)
+![FastMCP](https://img.shields.io/badge/MCP-FastMCP-black)
+![Ruff](https://img.shields.io/badge/lint-ruff-261230)
+
+---
+
+## Visão Geral
+
+`infra-agent-mcp` desacopla chamadas de ferramentas de agentes de IA do acesso shell remoto usando uma fronteira de segurança em duas camadas: um servidor **FastMCP** local via stdio ([`src/infra_agent_mcp/server.py`](src/infra_agent_mcp/server.py)) que aplica políticas por tier e redige segredos, pareado com um dispatcher Bash remoto ([`remote/infra-agent-ctl`](remote/infra-agent-ctl)) fixado via SSH `ForceCommand`.
+
+- **Enforcement fail-closed:** Todos os hosts, stacks, units systemd e ações são validados contra [`hosts.example.yaml`](hosts.example.yaml) / `hosts.yaml` em [`src/infra_agent_mcp/policy.py`](src/infra_agent_mcp/policy.py) antes de qualquer processo SSH ser iniciado.
+- **Validação de identificadores entre fronteiras:** Tanto o Python local quanto o Bash remoto impõem `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` (e rejeitam `..`) para impedir injeção de shell e de flags de CLI.
+- **Proteção de contexto e segredos:** Consultas de log são limitadas (`1..500` linhas), saídas remotas passam por redação de segredos via regex (preservando os nomes das chaves) e respostas são truncadas em `32000` caracteres por padrão (`INFRA_AGENT_MAX_OUTPUT_CHARS`).
+- **Defesa em profundidade remota:** `infra-agent-ctl` rejeita shells interativos, registra toda invocação no `syslog`, resolve stacks via busca literal com `awk` em `/etc/infra-agent-ctl/stacks.conf` e suporta `/etc/infra-agent-ctl/mode` (`readonly`).
+
+## Arquitetura
+
+```mermaid
+flowchart LR
+    Agent["Cliente MCP / Agente de IA"] -->|"stdio (FastMCP)"| Server["infra-agent-mcp (server.py)"]
+    Server -->|"Valida tier e allowlists"| Policy["Política e Redação (policy.py)"]
+    Policy -->|"ssh -T BatchMode=yes (timeout 60s)"| SSH["OpenSSH ForceCommand"]
+    SSH -->|"SSH_ORIGINAL_COMMAND"| Ctl["infra-agent-ctl (root)"]
+    Ctl -->|"Lê allowlist / mode"| Conf["/etc/infra-agent-ctl/stacks.conf & mode"]
+    Ctl -->|"Operações escopadas"| Host["Docker / systemd / journald"]
+```
+
+## Início Rápido
+
+### Pré-requisitos
+
+- Python `>= 3.11` e `uv`
+- Cliente OpenSSH (`ssh`) com autenticação por chave configurada em `~/.ssh/config`
+- Host Linux remoto com `sudo`, `docker` (com Compose v2) e `systemd` / `journalctl`
+
+### Configuração local
+
+```bash
+cp hosts.example.yaml hosts.yaml
+uv sync --extra dev
+uv run pytest
+```
+
+### Configuração no host remoto
+
+1. Instale o dispatcher e o `stacks.conf` opcional via SSH `stdin`:
+
+```bash
+deploy/install-remote.sh admin@host stacks.conf
+```
+
+`/etc/infra-agent-ctl/stacks.conf` mapeia nomes de stack para diretórios absolutos do Compose (`nome=/caminho/absoluto`, um por linha):
+
+```ini
+my-app=/opt/stacks/my-app
+monitoring=/opt/stacks/monitoring
+```
+
+2. Crie um usuário dedicado `ai-agent`, instale [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example) em `/etc/sudoers.d/ai-agent` (preservando `SSH_ORIGINAL_COMMAND`) e restrinja `~ai-agent/.ssh/authorized_keys`:
+
+```text
+command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
+```
+
+3. Opcional — ative o modo somente leitura no próprio host remoto (bloqueia `stack-apply` e `unit-restart`):
+
+```bash
+echo readonly | sudo tee /etc/infra-agent-ctl/mode
+```
+
+## Configuração
+
+### Variáveis de Ambiente
+
+| Variável | Descrição | Padrão | Obrigatória |
+|---|---|---|---|
+| `INFRA_AGENT_HOSTS` | Caminho para o arquivo YAML de inventário e políticas de hosts | `hosts.yaml` | Não |
+| `INFRA_AGENT_MAX_OUTPUT_CHARS` | Limite máximo de caracteres retornados por comando remoto antes do truncamento | `32000` | Não |
+
+### Inventário de Hosts (`hosts.yaml`)
+
+Veja [`hosts.example.yaml`](hosts.example.yaml) para um template completo. Cada entrada sob `hosts:` aceita:
+
+| Campo | Descrição | Padrão |
+|---|---|---|
+| `ssh_host` | Alias SSH definido em `~/.ssh/config` (`BatchMode=yes` obrigatório) | *(obrigatório)* |
+| `tier` | Tier de risco: `operational`, `critical` ou `sensitive` | `sensitive` |
+| `allowed_stacks` | Lista de stacks Compose permitidas para `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
+| `allowed_units` | Lista de units systemd permitidas para `service_logs` (`source="journal"`) | `[]` |
+| `allowed_containers` | Lista de containers Docker permitidos para `service_logs` (`[]` = qualquer container) | `[]` |
+| `restart_units` | Lista de units systemd permitidas para `unit_restart` | `[]` |
+
+### Matriz de Políticas por Tier
+
+| Tier | Tools de Leitura e Triagem | `stack_apply` / `unit_restart` |
+|---|---|---|
+| `operational` | Permitido | Permitido nos alvos em allowlist |
+| `critical` | Permitido | Permitido nos alvos em allowlist com `confirm=True` |
+| `sensitive` | Permitido | Recusado (somente leitura) |
+
+## Uso
+
+### Configuração do Cliente MCP
+
+Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
+
+```json
+{
+  "mcpServers": {
+    "infra-agent": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/infra-agent-mcp", "run", "infra-agent-mcp"],
+      "env": {
+        "INFRA_AGENT_HOSTS": "/path/to/infra-agent-mcp/hosts.yaml",
+        "INFRA_AGENT_MAX_OUTPUT_CHARS": "32000"
+      }
+    }
+  }
+}
+```
+
+### Referência das Tools MCP
+
+| Tool | Anotação | Parâmetros | Subcomando Remoto |
+|---|---|---|---|
+| `list_hosts` | Read-only | *(nenhum)* | *(YAML local)* |
+| `host_vitals` | Read-only | `host: str` | `vitals` |
+| `service_triage` | Read-only | `host: str` | `triage` |
+| `pve_status` | Read-only | `host: str` | `pve-status` |
+| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
+| `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
+| `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
+| `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"`, `confirm=False` | `stack-apply` |
+| `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
+
+## Desenvolvimento
+
+### Estrutura do Repositório
+
+```text
+infra-agent-mcp/
+├── deploy/                  # Instalador remoto e template de sudoers
+├── docs/adr/                # Log de decisões arquiteturais
+├── remote/                  # Dispatcher bash SSH ForceCommand (infra-agent-ctl)
+├── src/infra_agent_mcp/     # Servidor FastMCP e enforcement de políticas
+├── tests/                   # Testes unitários e de integração com mocks
+├── AGENTS.md                # Governança e invariantes para agentes
+├── hosts.example.yaml       # Inventário de exemplo
+└── pyproject.toml           # Dependências, pytest e configuração do ruff
+```
+
+### Comandos de Validação
+
+```bash
+uv sync --extra dev
+uv run pytest
+uv run ruff check src tests
+bash -n remote/infra-agent-ctl deploy/install-remote.sh
+git diff --check
+```
+
+## Licença
+
+Privado / Interno

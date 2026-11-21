@@ -2,56 +2,139 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
-import subprocess
 from pathlib import Path
 from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
     check_stack_apply,
+    check_unit_restart,
     load_hosts,
     redact_secrets,
     validate_identifier,
 )
 
-mcp = FastMCP("infra-agent-mcp")
+INSTRUCTIONS = """\
+Infrastructure tools over restricted SSH. Recommended flow:
+1. list_hosts: discover hosts, tiers, and the stacks/units each one allows.
+2. host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
+3. unit_status / service_logs / stack_logs: inspect logs (output is secret-redacted and truncated).
+4. stack_plan: validate the compose config before any change.
+5. stack_apply / unit_restart: mutate only when needed.
+
+Tiers:
+- operational: stack_apply and unit_restart allowed on allowlisted stacks/units.
+- critical: same, but mutations require confirm=True (only after stack_plan / logs review).
+- sensitive: read-only; all mutations are refused.
+Errors list the valid options; correct the call instead of retrying unchanged.
+"""
+
+mcp = FastMCP("infra-agent-mcp", instructions=INSTRUCTIONS)
+
+_READ = ToolAnnotations(readOnlyHint=True)
+_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
 
 _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
+_SSH_TIMEOUT_S = 60
+
+
+def _max_output_chars() -> int:
+    try:
+        return max(1, int(os.environ.get("INFRA_AGENT_MAX_OUTPUT_CHARS", "32000")))
+    except ValueError:
+        return 32000
+
+
+def _truncate(text: str, keep_tail: bool = False) -> str:
+    limit = _max_output_chars()
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    note = f"[output truncated: {omitted} of {len(text)} chars omitted]"
+    # INVARIANT: log output is chronological, so the newest lines (the tail) carry the
+    # diagnostic signal; non-log output (vitals, triage) keeps the head.
+    if keep_tail:
+        return f"{note}\n{text[-limit:]}"
+    return f"{text[:limit]}\n{note}"
 
 
 def _get_host(host_name: str) -> HostConfig:
     hosts = load_hosts(_DEFAULT_CONFIG)
     if host_name not in hosts:
-        raise PolicyError(f"Unknown host '{host_name}'. Configured: {', '.join(sorted(hosts))}")
+        raise PolicyError(
+            f"Unknown host '{host_name}'. Configured: {', '.join(sorted(hosts))}"
+        )
     return hosts[host_name]
 
 
-def _run_remote(host: HostConfig, remote_cmd: str) -> str:
+async def _run_remote(host: HostConfig, remote_cmd: str, keep_tail: bool = False) -> str:
     cmd = [
         "ssh",
+        "-T",
         "-o",
         "ConnectTimeout=5",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=2",
         host.ssh_host,
         remote_cmd,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-    combined = proc.stdout
-    if proc.stderr:
-        combined = f"{combined}\n[stderr]\n{proc.stderr}".strip()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "'ssh' executable not found on the MCP server host; install openssh-client."
+        ) from exc
+    try:
+        out_b, err_b = await asyncio.wait_for(
+            proc.communicate(), timeout=_SSH_TIMEOUT_S
+        )
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(
+            f"Timed out after {_SSH_TIMEOUT_S}s running '{remote_cmd}' on '{host.name}'. "
+            "Check host reachability (host_vitals) or retry with fewer lines."
+        ) from exc
+    stdout = out_b.decode("utf-8", errors="replace")
+    stderr = err_b.decode("utf-8", errors="replace")
+    combined = stdout
+    if stderr:
+        combined = f"{combined}\n[stderr]\n{stderr}".strip()
+    safe = _truncate(redact_secrets(combined), keep_tail)
     if proc.returncode != 0:
-        raise RuntimeError(f"Remote command failed (exit {proc.returncode}): {redact_secrets(combined)}")
-    return redact_secrets(combined)
+        raise RuntimeError(f"Remote command failed (exit {proc.returncode}): {safe}")
+    return safe
 
 
-@mcp.tool()
-def list_hosts() -> list[dict[str, object]]:
-    """List configured infrastructure hosts and their permission tiers."""
+def _require_stack(cfg: HostConfig, stack: str) -> None:
+    validate_identifier(stack, "stack")
+    if stack not in cfg.allowed_stacks:
+        allowed = ", ".join(cfg.allowed_stacks) or "none configured"
+        raise PolicyError(
+            f"Stack '{stack}' is not in allowed_stacks for host '{cfg.name}' (allowed: {allowed})."
+        )
+
+
+@mcp.tool(annotations=_READ)
+async def list_hosts() -> list[dict[str, object]]:
+    """List configured infrastructure hosts, their permission tiers and allowlists."""
     hosts = load_hosts(_DEFAULT_CONFIG)
     return [
         {
@@ -59,25 +142,36 @@ def list_hosts() -> list[dict[str, object]]:
             "tier": h.tier,
             "allowed_stacks": list(h.allowed_stacks),
             "allowed_units": list(h.allowed_units),
+            "allowed_containers": list(h.allowed_containers),
+            "containers_scope": "allowlist" if h.allowed_containers else "any",
+            "restart_units": list(h.restart_units),
+            "role": h.role,
+            "tags": list(h.tags),
         }
         for h in hosts.values()
     ]
 
 
-@mcp.tool()
-def host_vitals(host: str) -> str:
-    """Check uptime, RAM, and disk usage on a host."""
-    return _run_remote(_get_host(host), "vitals")
+@mcp.tool(annotations=_READ)
+async def host_vitals(host: str) -> str:
+    """Check uptime, CPU count, RAM, disk and Docker disk usage on a host."""
+    return await _run_remote(_get_host(host), "vitals")
 
 
-@mcp.tool()
-def service_triage(host: str) -> str:
-    """List failing/unhealthy Docker containers, running containers, and failed systemd units."""
-    return _run_remote(_get_host(host), "triage")
+@mcp.tool(annotations=_READ)
+async def service_triage(host: str) -> str:
+    """Triage a host: failing Docker containers (if installed), failed units/timers, recent OOM kills."""
+    return await _run_remote(_get_host(host), "triage")
 
 
-@mcp.tool()
-def service_logs(
+@mcp.tool(annotations=_READ)
+async def pve_status(host: str) -> str:
+    """Proxmox VE overview: VMs (`qm list`), LXC (`pct list`), storage (`pvesm status`), ZFS health."""
+    return await _run_remote(_get_host(host), "pve-status")
+
+
+@mcp.tool(annotations=_READ)
+async def service_logs(
     host: str,
     target: str,
     source: Literal["docker", "journal"] = "docker",
@@ -88,24 +182,52 @@ def service_logs(
     validate_identifier(target, "target")
     bounded = max(1, min(lines, 500))
     if source == "journal":
-        if cfg.allowed_units and target not in cfg.allowed_units:
-            raise PolicyError(f"Unit '{target}' not in allowed_units for host '{cfg.name}'.")
-        return _run_remote(cfg, f"journal {target} {bounded}")
-    return _run_remote(cfg, f"docker-logs {target} {bounded}")
+        if target not in cfg.allowed_units:
+            allowed = ", ".join(cfg.allowed_units) or "none configured"
+            raise PolicyError(
+                f"Unit '{target}' not in allowed_units for host '{cfg.name}' (allowed: {allowed})."
+            )
+        return await _run_remote(cfg, f"journal {target} {bounded}", keep_tail=True)
+    if cfg.allowed_containers and target not in cfg.allowed_containers:
+        raise PolicyError(
+            f"Container '{target}' not in allowed_containers for host '{cfg.name}' "
+            f"(allowed: {', '.join(cfg.allowed_containers)})."
+        )
+    return await _run_remote(cfg, f"docker-logs {target} {bounded}", keep_tail=True)
 
 
-@mcp.tool()
-def stack_plan(host: str, stack: str) -> str:
+@mcp.tool(annotations=_READ)
+async def unit_status(host: str, unit: str) -> str:
+    """Show `systemctl status` (state, PID, memory, last exit) for an allowlisted systemd unit."""
+    cfg = _get_host(host)
+    validate_identifier(unit, "unit")
+    if unit not in cfg.allowed_units:
+        allowed = ", ".join(cfg.allowed_units) or "none configured"
+        raise PolicyError(
+            f"Unit '{unit}' not in allowed_units for host '{cfg.name}' (allowed: {allowed})."
+        )
+    return await _run_remote(cfg, f"unit-status {unit}")
+
+
+@mcp.tool(annotations=_READ)
+async def stack_logs(host: str, stack: str, lines: int = 100) -> str:
+    """Fetch recent, secret-redacted `docker compose logs` for an allowlisted stack."""
+    cfg = _get_host(host)
+    _require_stack(cfg, stack)
+    bounded = max(1, min(lines, 500))
+    return await _run_remote(cfg, f"stack-logs {stack} {bounded}", keep_tail=True)
+
+
+@mcp.tool(annotations=_READ)
+async def stack_plan(host: str, stack: str) -> str:
     """Validate Docker Compose config and inspect git/container state without mutating."""
     cfg = _get_host(host)
-    validate_identifier(stack, "stack")
-    if stack not in cfg.allowed_stacks:
-        raise PolicyError(f"Stack '{stack}' is not in allowed_stacks for host '{cfg.name}'.")
-    return _run_remote(cfg, f"stack-plan {stack}")
+    _require_stack(cfg, stack)
+    return await _run_remote(cfg, f"stack-plan {stack}")
 
 
-@mcp.tool()
-def stack_apply(
+@mcp.tool(annotations=_WRITE)
+async def stack_apply(
     host: str,
     stack: str,
     action: Literal["pull", "up", "restart"],
@@ -114,7 +236,15 @@ def stack_apply(
     """Apply a scoped Docker Compose action (pull, up, restart) according to host tier policy."""
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
-    return _run_remote(cfg, f"stack-apply {stack} {action}")
+    return await _run_remote(cfg, f"stack-apply {stack} {action}")
+
+
+@mcp.tool(annotations=_WRITE)
+async def unit_restart(host: str, unit: str, confirm: bool = False) -> str:
+    """Restart an allowlisted systemd unit (restart_units); critical hosts require confirm=True."""
+    cfg = _get_host(host)
+    check_unit_restart(cfg, unit, confirm)
+    return await _run_remote(cfg, f"unit-restart {unit}")
 
 
 def main() -> None:

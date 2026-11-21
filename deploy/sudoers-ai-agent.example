@@ -1,6 +1,14 @@
-# Example /etc/sudoers.d/ai-agent (install with: visudo -cf sudoers-ai-agent)
-# Only needed if ai-agent is NOT in the docker group and uses sudo for scoped actions,
-# OR if stack-apply needs elevated permissions on compose directories.
-# Adjust paths and remove stack-apply lines on sensitive/read-only hosts.
+# /etc/sudoers.d/ai-agent  (validate with: visudo -cf sudoers-ai-agent.example)
+#
+# How it fits together: sshd runs the ForceCommand from authorized_keys, which is
+#   command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,...
+# The agent's real command arrives in SSH_ORIGINAL_COMMAND, NOT as sudo arguments,
+# so the rule below allows the script with no arguments. sudo's env_reset would drop
+# SSH_ORIGINAL_COMMAND / SSH_CLIENT, hence the env_keep line.
+#
+# Not needed if you run the ForceCommand directly as an agent user that is in the
+# docker group and you do not use unit-restart (which needs root).
+# On read-only hosts also create /etc/infra-agent-ctl/mode containing "readonly".
 
-ai-agent ALL=(root) NOPASSWD: /usr/local/bin/infra-agent-ctl *
+Defaults:ai-agent env_keep += "SSH_ORIGINAL_COMMAND SSH_CLIENT"
+ai-agent ALL=(root) NOPASSWD: /usr/local/bin/infra-agent-ctl

@@ -11,9 +11,23 @@ import yaml
 
 Tier = Literal["operational", "critical", "sensitive"]
 
-_IDENT_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
-_SECRET_LINE_RE = re.compile(
-    r"(?i)^.*(?:password|secret|token|api[_-]?key|private[_-]?key|pwd|auth|credential|bearer|cookie)\s*[:=].*$"
+_IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_TOKEN_RES = (
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+)
+_KEY_VALUE_RE = re.compile(
+    r"(?i)([\w.\-\"']*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|pwd|auth|credential|bearer|cookie)"
+    r"[\w.\-\"']*\s*[:=]\s*)(?!\[REDACTED\])\S.*"
 )
 
 
@@ -26,9 +40,15 @@ class HostConfig:
     name: str
     ssh_host: str
     tier: Tier
-    stacks_root: str = "/opt/stacks"
     allowed_stacks: tuple[str, ...] = field(default_factory=tuple)
     allowed_units: tuple[str, ...] = field(default_factory=tuple)
+    allowed_containers: tuple[str, ...] = field(
+        default_factory=tuple
+    )  # empty = any container
+    restart_units: tuple[str, ...] = field(default_factory=tuple)
+    # Informational metadata only: never consulted by any policy check.
+    role: str = ""
+    tags: tuple[str, ...] = field(default_factory=tuple)
 
 
 def load_hosts(config_path: Path) -> dict[str, HostConfig]:
@@ -42,13 +62,23 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
         tier = cfg.get("tier", "sensitive")
         if tier not in ("operational", "critical", "sensitive"):
             raise PolicyError(f"Invalid tier '{tier}' for host '{name}'")
+        # INVARIANT: sensitive hosts are read-only; check_unit_restart() refuses them, so a
+        # restart_units entry would be dead config that misleads operators. Fail closed at load.
+        if tier == "sensitive" and cfg.get("restart_units"):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove restart_units "
+                "or change the tier to 'critical' or 'operational'."
+            )
         hosts[name] = HostConfig(
             name=name,
             ssh_host=cfg["ssh_host"],
             tier=tier,
-            stacks_root=cfg.get("stacks_root", "/opt/stacks"),
             allowed_stacks=tuple(cfg.get("allowed_stacks") or ()),
             allowed_units=tuple(cfg.get("allowed_units") or ()),
+            allowed_containers=tuple(cfg.get("allowed_containers") or ()),
+            restart_units=tuple(cfg.get("restart_units") or ()),
+            role=str(cfg.get("role") or ""),
+            tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
     return hosts
 
@@ -66,21 +96,44 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
     if action not in ("pull", "up", "restart"):
         raise PolicyError(f"Unsupported stack action: '{action}'")
     if host.tier == "sensitive":
-        raise PolicyError(f"Host '{host.name}' is tier 'sensitive': stack mutations are disabled.")
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': stack mutations are disabled."
+        )
     if stack not in host.allowed_stacks:
-        raise PolicyError(f"Stack '{stack}' is not in allowed_stacks for host '{host.name}'.")
+        allowed = ", ".join(host.allowed_stacks) or "none configured"
+        raise PolicyError(
+            f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
+        )
     if host.tier == "critical" and not confirm:
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
         )
 
 
+def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
+    """Enforce per-tier policy for systemd unit restarts."""
+    validate_identifier(unit, "unit")
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': unit restarts are disabled."
+        )
+    if unit not in host.restart_units:
+        allowed = ", ".join(host.restart_units) or "none configured"
+        raise PolicyError(
+            f"Unit '{unit}' is not in restart_units for host '{host.name}' (allowed: {allowed})."
+        )
+    if host.tier == "critical" and not confirm:
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing service_logs."
+        )
+
+
 def redact_secrets(text: str) -> str:
-    """Mask lines that look like credentials, tokens, or secrets."""
-    out_lines: list[str] = []
-    for line in text.splitlines():
-        if _SECRET_LINE_RE.match(line):
-            out_lines.append("[REDACTED_SECRET_LINE]")
-        else:
-            out_lines.append(line)
-    return "\n".join(out_lines)
+    """Mask credentials while keeping key names so agents retain debugging context."""
+    text = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
+    for pattern in _TOKEN_RES:
+        text = pattern.sub("[REDACTED_TOKEN]", text)
+    return "\n".join(
+        _KEY_VALUE_RE.sub(r"\1[REDACTED]", line) for line in text.splitlines()
+    )

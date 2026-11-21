@@ -1,0 +1,52 @@
+# NOTES.md — Active Contracts and Runtime Memory
+
+> Stores the active runtime contracts (WHAT interacts with WHAT), live communication topology, and critical gotchas.
+> Historical architectural decisions live in [`docs/adr/decisions.md`](../docs/adr/decisions.md).
+
+---
+
+## How to Use this File
+
+1. **Read before planning.** Active contracts and gotchas here take precedence over unstated defaults.
+2. **Keep this file lean:** Only store ACTIVE contracts, live topology, open technical debt, and critical gotchas.
+3. **Architectural decisions:** Record in [`docs/adr/decisions.md`](../docs/adr/decisions.md). Do NOT accumulate historical decisions here.
+4. **CRITICAL INVARIANT:** NEVER create task-specific headings (e.g., `## [Task XX.Y]`) in `NOTES.md`.
+
+---
+
+## Active Contracts
+
+### 1. MCP Server <-> Remote Dispatcher Protocol
+
+| MCP Tool (`server.py`) | Remote Command (`infra-agent-ctl`) | Tier Policy (`policy.py`) | Notes |
+|---|---|---|---|
+| `list_hosts()` | *(local YAML only)* | All tiers | Reads `INFRA_AGENT_HOSTS` (default `hosts.yaml`). |
+| `host_vitals(host)` | `vitals` | All tiers | Read-only (`uptime`, `nproc`, `free -h`, `df -h`, `docker system df`). |
+| `service_triage(host)` | `triage` | All tiers | Read-only (`restarting`/`exited`, `unhealthy`, `running`, `systemctl --failed`, failed timers, 24h kernel OOM kills; container checks skipped if Docker is absent). |
+| `service_logs(host, target, source, lines)` | `docker-logs <target> <lines>` / `journal <target> <lines>` | All tiers | `lines` clamped `1..500`; `journal` requires `target in allowed_units`. |
+| `unit_status(host, unit)` | `unit-status <unit>` | All tiers | `systemctl status -n 0`; requires `unit in allowed_units`. |
+| `pve_status(host)` | `pve-status` | All tiers | Read-only `qm list`, `pct list`, `pvesm status`, `zpool status -x`; each missing binary is skipped with a notice. |
+| `stack_logs(host, stack, lines)` | `stack-logs <stack> <lines>` | All tiers | `lines` clamped `1..500`; requires `stack in allowed_stacks`. |
+| `stack_plan(host, stack)` | `stack-plan <stack>` | All tiers | Runs `git status -sb`, `docker compose config --quiet`, `docker compose ps`. |
+| `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart")`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
+| `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
+
+### 2. Cross-Boundary Security Invariants
+
+- **Identifier Regex:** `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` + reject `".."` MUST match identically in [`src/infra_agent_mcp/policy.py`](../src/infra_agent_mcp/policy.py) (`validate_identifier`) and [`remote/infra-agent-ctl`](../remote/infra-agent-ctl) (`validate_ident`).
+- **Output Guardrails:** All remote output passes through `redact_secrets()` before `_truncate()` (log tools keep the tail, others the head; `INFRA_AGENT_MAX_OUTPUT_CHARS`, default `32000`).
+- **SSH Hardening:** `_run_remote` enforces `-T`, `ConnectTimeout=5`, `BatchMode=yes`, `ClearAllForwardings=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=2`, and `60s` asyncio timeout.
+
+---
+
+## Gotchas & Pitfalls
+
+- **`docker ps` filter conjunction:** Passing multiple `--filter` flags of different types (e.g. `status=` + `health=`) acts as a logical AND in Docker CLI. Keep `restarting`/`exited` and `health=unhealthy` as separate `docker ps` calls in `remote/infra-agent-ctl`.
+- **Remote `ForceCommand` + `sudo`:** `authorized_keys` invokes `sudo -n /usr/local/bin/infra-agent-ctl`, which reads `$SSH_ORIGINAL_COMMAND`. Do not break `SSH_ORIGINAL_COMMAND` preservation in `sudoers` (`env_keep += "SSH_ORIGINAL_COMMAND"` if `env_reset` is active, or direct `ForceCommand`).
+
+---
+
+## Deliberate Technical Debt
+
+| Debt | Rationale | Revisit When |
+|---|---|---|

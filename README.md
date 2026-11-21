@@ -1,20 +1,173 @@
 # infra-agent-mcp
 
-Generic least-privilege **MCP Server** + **SSH `ForceCommand` dispatcher** for AI agents to inspect and safely operate Linux/Docker hosts.
+Least-privilege **FastMCP server** and **SSH `ForceCommand` dispatcher** for AI agents to inspect and safely operate Linux and Docker hosts.
+
+**[English](README.md)** | **[Português (Brasil)](README.pt-br.md)**
+
+![Python 3.11+](https://img.shields.io/badge/python-%3E%3D3.11-blue)
+![FastMCP](https://img.shields.io/badge/MCP-FastMCP-black)
+![Ruff](https://img.shields.io/badge/lint-ruff-261230)
+
+---
+
+## Overview
+
+`infra-agent-mcp` decouples AI agent tool calls from remote host shell access using a two-layer security boundary: a local **FastMCP** stdio server ([`src/infra_agent_mcp/server.py`](src/infra_agent_mcp/server.py)) that enforces host tiers and redacts secrets, paired with a remote Bash dispatcher ([`remote/infra-agent-ctl`](remote/infra-agent-ctl)) pinned via SSH `ForceCommand`.
+
+- **Fail-closed policy enforcement:** All hosts, stacks, systemd units, and actions are validated against [`hosts.example.yaml`](hosts.example.yaml) / `hosts.yaml` in [`src/infra_agent_mcp/policy.py`](src/infra_agent_mcp/policy.py) before any SSH process is spawned.
+- **Cross-boundary identifier validation:** Both local Python and remote Bash enforce `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` (and reject `..`) to prevent shell injection and CLI flag injection.
+- **Context & secret protection:** Log queries are bounded (`1..500` lines), remote outputs pass through regex secret redaction (preserving key names), and responses are truncated at `32000` characters by default (`INFRA_AGENT_MAX_OUTPUT_CHARS`).
+- **Remote defense in depth:** `infra-agent-ctl` rejects interactive shells, logs every invocation to `syslog`, maps stacks via literal `awk` lookups in `/etc/infra-agent-ctl/stacks.conf`, and supports `/etc/infra-agent-ctl/mode` (`readonly`).
 
 ## Architecture
 
-1. **Remote Dispatcher ([remote/infra-agent-ctl](remote/infra-agent-ctl)):**
-   - Installed as `root:root` (`0755`) and enforced via SSH `authorized_keys` `ForceCommand` (`no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty`).
-   - Rejects interactive shells and arbitrary commands; validates all identifiers strictly and logs every invocation to `syslog`.
-2. **Local MCP Server ([src/infra_agent_mcp/server.py](src/infra_agent_mcp/server.py)):**
-   - Exposes typed tools (`list_hosts`, `host_vitals`, `service_triage`, `service_logs`, `stack_plan`, `stack_apply`) configured via `hosts.yaml` (see [hosts.example.yaml](hosts.example.yaml)).
-   - Enforces per-host risk tiers (`operational`, `critical`, `sensitive`) and redacts secret-like lines before returning output to the LLM.
+```mermaid
+flowchart LR
+    Agent["MCP Client / AI Agent"] -->|"stdio (FastMCP)"| Server["infra-agent-mcp (server.py)"]
+    Server -->|"Validate tier & allowlists"| Policy["Policy & Redaction (policy.py)"]
+    Policy -->|"ssh -T BatchMode=yes (60s timeout)"| SSH["OpenSSH ForceCommand"]
+    SSH -->|"SSH_ORIGINAL_COMMAND"| Ctl["infra-agent-ctl (root)"]
+    Ctl -->|"Read allowlist / mode"| Conf["/etc/infra-agent-ctl/stacks.conf & mode"]
+    Ctl -->|"Scoped ops"| Host["Docker / systemd / journald"]
+```
 
-## Quick Start
+## Quickstart
+
+### Prerequisites
+
+- Python `>= 3.11` and `uv`
+- OpenSSH client (`ssh`) with key-based authentication configured in `~/.ssh/config`
+- Remote Linux host with `sudo`, `docker` (with Compose v2), and `systemd` / `journalctl`
+
+### Local setup
 
 ```bash
 cp hosts.example.yaml hosts.yaml
 uv sync --extra dev
 uv run pytest
 ```
+
+### Remote host setup
+
+1. Install the dispatcher and optional `stacks.conf` over SSH `stdin`:
+
+```bash
+deploy/install-remote.sh admin@host stacks.conf
+```
+
+`/etc/infra-agent-ctl/stacks.conf` maps stack identifiers to absolute Compose directories (`name=/absolute/path`, one per line):
+
+```ini
+my-app=/opt/stacks/my-app
+monitoring=/opt/stacks/monitoring
+```
+
+2. Create a dedicated `ai-agent` user, install [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example) to `/etc/sudoers.d/ai-agent` (preserving `SSH_ORIGINAL_COMMAND`), and lock down `~ai-agent/.ssh/authorized_keys`:
+
+```text
+command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
+```
+
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply` and `unit-restart`):
+
+```bash
+echo readonly | sudo tee /etc/infra-agent-ctl/mode
+```
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Description | Default | Required |
+|---|---|---|---|
+| `INFRA_AGENT_HOSTS` | Path to the YAML host inventory and tier policy file | `hosts.yaml` | No |
+| `INFRA_AGENT_MAX_OUTPUT_CHARS` | Maximum character length returned per remote command before truncation | `32000` | No |
+
+### Host Inventory (`hosts.yaml`)
+
+See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each host entry under `hosts:` supports:
+
+| Field | Description | Default |
+|---|---|---|
+| `ssh_host` | SSH host alias from `~/.ssh/config` (`BatchMode=yes` required) | *(required)* |
+| `tier` | Risk tier: `operational`, `critical`, or `sensitive` | `sensitive` |
+| `allowed_stacks` | List of Compose stack names permitted for `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
+| `allowed_units` | List of systemd units permitted for `service_logs` (`source="journal"`) and `unit_status` | `[]` |
+| `allowed_containers` | List of Docker containers permitted for `service_logs` (`[]` = any container; `list_hosts` reports this as `containers_scope: "any"`) | `[]` |
+| `role` | Optional free-text label shown in `list_hosts` (informational, not used by policy) | `""` |
+| `tags` | Optional list of labels shown in `list_hosts` (informational, not used by policy) | `[]` |
+| `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
+
+### Tier Policy Matrix
+
+| Tier | Read & Triage Tools | `stack_apply` / `unit_restart` |
+|---|---|---|
+| `operational` | Allowed | Allowed on allowlisted targets |
+| `critical` | Allowed | Allowed on allowlisted targets with `confirm=True` |
+| `sensitive` | Allowed | Refused (read-only) |
+
+## Usage
+
+### MCP Client Configuration
+
+Add `infra-agent-mcp` to your MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "infra-agent": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/infra-agent-mcp", "run", "infra-agent-mcp"],
+      "env": {
+        "INFRA_AGENT_HOSTS": "/path/to/infra-agent-mcp/hosts.yaml",
+        "INFRA_AGENT_MAX_OUTPUT_CHARS": "32000"
+      }
+    }
+  }
+}
+```
+
+### MCP Tools Reference
+
+| Tool | Annotation | Parameters | Remote Subcommand |
+|---|---|---|---|
+| `list_hosts` | Read-only | *(none)* | *(local YAML)* |
+| `host_vitals` | Read-only | `host: str` | `vitals` |
+| `service_triage` | Read-only | `host: str` | `triage` |
+| `unit_status` | Read-only | `host`, `unit` | `unit-status` |
+| `pve_status` | Read-only | `host: str` | `pve-status` |
+| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
+| `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
+| `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
+| `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"`, `confirm=False` | `stack-apply` |
+| `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
+
+## Development
+
+### Repository Layout
+
+```text
+infra-agent-mcp/
+├── deploy/                  # Remote installer and sudoers template
+├── docs/adr/                # Architectural decision log
+├── remote/                  # SSH ForceCommand bash dispatcher (infra-agent-ctl)
+├── src/infra_agent_mcp/     # FastMCP server and policy enforcement
+├── tests/                   # Unit and mocked integration tests
+├── AGENTS.md                # Agent governance and invariants
+├── hosts.example.yaml       # Example host inventory
+└── pyproject.toml           # Dependencies, pytest, and ruff configuration
+```
+
+### Validation Commands
+
+```bash
+uv sync --extra dev
+uv run pytest
+uv run ruff check src tests
+bash -n remote/infra-agent-ctl deploy/install-remote.sh
+git diff --check
+```
+
+## License
+
+Private / Internal

@@ -6,6 +6,7 @@ set -euo pipefail
 
 AUDIT_TAG="infra-agent-ctl"
 STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
+MODE_FILE="/etc/infra-agent-ctl/mode"
 
 log_audit() {
     logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
@@ -18,7 +19,7 @@ fail() {
 
 validate_ident() {
     local val="$1"
-    if [[ ! "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    if [[ ! "$val" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || [[ "$val" == *..* ]]; then
         fail "invalid identifier: $val"
     fi
 }
@@ -36,11 +37,17 @@ resolve_stack_dir() {
     validate_ident "$stack"
     [[ -f "$STACKS_CONFIG" ]] || fail "stacks config not found ($STACKS_CONFIG)"
     local line
-    line=$(grep -E "^${stack}=" "$STACKS_CONFIG" | head -n 1 || true)
-    [[ -n "$line" ]] || fail "stack '$stack' not in allowlist"
-    local dir="${line#*=}"
+    local dir
+    dir=$(awk -F= -v k="$stack" '$1 == k {print substr($0, length(k) + 2); exit}' "$STACKS_CONFIG")
+    [[ -n "$dir" ]] || fail "stack '$stack' not in allowlist"
     [[ -d "$dir" ]] || fail "stack directory does not exist: $dir"
     echo "$dir"
+}
+
+require_writable() {
+    if [[ -f "$MODE_FILE" ]] && [[ "$(tr -d '[:space:]' < "$MODE_FILE")" == "readonly" ]]; then
+        fail "host is in readonly mode ($MODE_FILE); mutation blocked"
+    fi
 }
 
 raw_cmd="${SSH_ORIGINAL_COMMAND:-}"
@@ -53,21 +60,57 @@ log_audit "$raw_cmd"
 case "$subcmd" in
     vitals)
         uptime
+        echo "cpus: $(nproc)"
         free -h
-        df -h / /var/lib/docker 2>/dev/null || df -h /
+        # INVARIANT: exclude virtual/overlay filesystems (LXC, Docker, snap) so real disks are not
+        # buried in noise; fall back to plain '/' if this df lacks -x support.
+        df -h -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null || df -h /
+        if command -v docker >/dev/null 2>&1; then
+            echo "=== DOCKER DISK USAGE ==="
+            docker system df 2>&1 || true
+        fi
         ;;
 
     triage)
-        echo "=== FAILED CONTAINERS ==="
-        docker ps -a \
-            --filter "status=restarting" \
-            --filter "status=exited" \
-            --filter "health=unhealthy" \
-            --format 'table {{.Names}}\t{{.Status}}\t{{.State}}'
-        echo "=== RUNNING CONTAINERS ==="
-        docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+        if command -v docker >/dev/null 2>&1; then
+            echo "=== FAILED CONTAINERS (restarting/exited) ==="
+            docker ps -a \
+                --filter "status=restarting" \
+                --filter "status=exited" \
+                --format 'table {{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+            echo "=== UNHEALTHY CONTAINERS ==="
+            docker ps \
+                --filter "health=unhealthy" \
+                --format 'table {{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+            echo "=== RUNNING CONTAINERS ==="
+            docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 || true
+        else
+            echo "=== DOCKER ==="
+            echo "docker not installed on this host; container checks skipped"
+        fi
         echo "=== FAILED SYSTEMD UNITS ==="
         systemctl --failed --no-pager --plain || true
+        echo "=== FAILED TIMERS ==="
+        systemctl --failed --type=timer --no-pager --plain || true
+        echo "=== RECENT OOM KILLS (24h) ==="
+        journalctl -k --since "24 hours ago" --no-pager -n 20 -g 'out of memory|oom-kill' 2>&1 || true
+        ;;
+
+    pve-status)
+        # INVARIANT: strictly read-only listings; each tool is optional so non-PVE hosts
+        # (or PVE hosts without ZFS) degrade to a notice instead of failing the call.
+        pve_section() {
+            echo "=== $1 ==="
+            if command -v "$2" >/dev/null 2>&1; then
+                "${@:2}" 2>&1 || true
+            else
+                echo "$2 not installed on this host; skipped"
+            fi
+        }
+        pve_section "VMS (qm list)" qm list
+        pve_section "CONTAINERS (pct list)" pct list
+        pve_section "STORAGE (pvesm status)" pvesm status
+        pve_section "ZFS HEALTH (zpool status -x)" zpool status -x
         ;;
 
     docker-logs)
@@ -88,6 +131,13 @@ case "$subcmd" in
         journalctl -u "$unit" -n "$lines" --no-pager
         ;;
 
+    unit-status)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: unit-status <unit>"
+        validate_ident "${args[1]}"
+        # INVARIANT: status exits non-zero (3) for inactive units; that is data, not an error.
+        systemctl status --no-pager -n 0 -- "${args[1]}" || true
+        ;;
+
     stack-plan)
         [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-plan <stack>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
@@ -97,7 +147,24 @@ case "$subcmd" in
         docker compose ps
         ;;
 
+    stack-logs)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-logs <stack> <lines>"
+        stack_dir=$(resolve_stack_dir "${args[1]}")
+        validate_uint "${args[2]}" 500
+        cd "$stack_dir"
+        docker compose logs --tail "${args[2]}" --timestamps --no-color 2>&1
+        ;;
+
+    unit-restart)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: unit-restart <unit>"
+        require_writable
+        validate_ident "${args[1]}"
+        systemctl restart -- "${args[1]}"
+        systemctl status --no-pager -n 5 -- "${args[1]}" || true
+        ;;
+
     stack-apply)
+        require_writable
         [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"

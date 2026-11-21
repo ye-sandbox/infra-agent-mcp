@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Installs infra-agent-ctl (and optionally stacks.conf) on a remote host.
+# Files are streamed over stdin, so no predictable paths are created in /tmp.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -11,12 +13,21 @@ STACKS_CONF="${2:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CTL_SRC="${SCRIPT_DIR}/../remote/infra-agent-ctl"
 
-scp "$CTL_SRC" "${TARGET}:/tmp/infra-agent-ctl"
-ssh "$TARGET" "sudo install -o root -g root -m 0755 /tmp/infra-agent-ctl /usr/local/bin/infra-agent-ctl && rm -f /tmp/infra-agent-ctl && sudo mkdir -p /etc/infra-agent-ctl"
+[[ -f "$CTL_SRC" ]] || { echo "missing $CTL_SRC" >&2; exit 1; }
+if [[ -n "$STACKS_CONF" && ! -f "$STACKS_CONF" ]]; then
+    echo "stacks config not found: $STACKS_CONF" >&2
+    exit 1
+fi
 
+# $1 = local source, $2 = remote destination, $3 = octal mode
+push_file() {
+    local src="$1" dest="$2" mode="$3"
+    ssh "$TARGET" "sudo mkdir -p /etc/infra-agent-ctl && sudo tee '$dest' >/dev/null && sudo chown root:root '$dest' && sudo chmod $mode '$dest'" < "$src"
+}
+
+push_file "$CTL_SRC" /usr/local/bin/infra-agent-ctl 0755
 if [[ -n "$STACKS_CONF" ]]; then
-    scp "$STACKS_CONF" "${TARGET}:/tmp/stacks.conf"
-    ssh "$TARGET" "sudo install -o root -g root -m 0644 /tmp/stacks.conf /etc/infra-agent-ctl/stacks.conf && rm -f /tmp/stacks.conf"
+    push_file "$STACKS_CONF" /etc/infra-agent-ctl/stacks.conf 0644
 fi
 
 echo "Installed /usr/local/bin/infra-agent-ctl on ${TARGET}."

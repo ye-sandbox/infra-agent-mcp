@@ -1,0 +1,185 @@
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+BASH = shutil.which("bash") or "/bin/bash"
+CTL = Path(__file__).parent.parent / "remote" / "infra-agent-ctl"
+
+FAKE_BIN = """#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$FAKE_LOG"
+"""
+
+
+@pytest.fixture
+def env(tmp_path):
+    conf = tmp_path / "etc"
+    conf.mkdir()
+    stack_dir = tmp_path / "stacks" / "app"
+    stack_dir.mkdir(parents=True)
+    (conf / "stacks.conf").write_text(f"app={stack_dir}\na.b={stack_dir}\n")
+    script = tmp_path / "ctl"
+    script.write_text(CTL.read_text().replace("/etc/infra-agent-ctl", str(conf)))
+    script.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name in ("docker", "systemctl", "journalctl", "logger", "uptime", "free", "df", "nproc"):
+        p = bindir / name
+        p.write_text(FAKE_BIN)
+        p.chmod(0o755)
+    log = tmp_path / "calls.log"
+    log.touch()
+    return {"script": script, "bin": bindir, "log": log, "conf": conf}
+
+
+def call(env, command, path_tail="/usr/bin:/bin"):
+    e = {
+        "PATH": f"{env['bin']}:{path_tail}",
+        "FAKE_LOG": str(env["log"]),
+        "USER": "tester",
+    }
+    if command is not None:
+        e["SSH_ORIGINAL_COMMAND"] = command
+    r = subprocess.run([BASH, str(env["script"])], env=e, capture_output=True, text=True, check=False)
+    return r, env["log"].read_text()
+
+
+def test_no_command_is_denied(env) -> None:
+    r, _ = call(env, None)
+    assert r.returncode != 0 and "interactive shell disabled" in r.stderr
+
+
+def test_unknown_command(env) -> None:
+    r, _ = call(env, "rm -rf /")
+    assert r.returncode != 0 and "unknown command" in r.stderr
+
+
+def test_audit_logging(env) -> None:
+    _, log = call(env, "vitals")
+    assert "logger -t infra-agent-ctl" in log
+
+
+def test_vitals_includes_nproc_and_docker_df(env) -> None:
+    r, log = call(env, "vitals")
+    assert r.returncode == 0
+    assert "nproc" in log or "cpus:" in r.stdout
+    assert "docker system df" in log
+
+
+def test_triage_separates_unhealthy_query(env) -> None:
+    r, log = call(env, "triage")
+    assert r.returncode == 0
+    docker = [line for line in log.splitlines() if line.startswith("docker ps")]
+    assert len(docker) == 3
+    assert any("health=unhealthy" in line and "status=" not in line for line in docker)
+    assert all(not ("health=unhealthy" in line and "status=" in line) for line in docker)
+
+
+@pytest.mark.parametrize("bad", ["-rf", "a..b", "a;b", ".x", "a/b"])
+def test_docker_logs_rejects_bad_identifiers(env, bad) -> None:
+    r, log = call(env, f"docker-logs {bad} 10")
+    assert r.returncode != 0 and "docker logs" not in log
+
+
+def test_docker_logs_ok_and_bounds(env) -> None:
+    r, log = call(env, "docker-logs web 10")
+    assert r.returncode == 0 and "docker logs --tail 10 --timestamps web" in log
+    r, _ = call(env, "docker-logs web 501")
+    assert r.returncode != 0
+
+
+def test_journal(env) -> None:
+    r, log = call(env, "journal docker 20")
+    assert r.returncode == 0 and "journalctl -u docker -n 20" in log
+
+
+def test_stack_lookup_is_literal(env) -> None:
+    r, _ = call(env, "stack-plan axb")
+    assert r.returncode != 0 and "not in allowlist" in r.stderr
+    r, _ = call(env, "stack-plan a.b")
+    assert r.returncode == 0
+
+
+def test_stack_logs(env) -> None:
+    r, log = call(env, "stack-logs app 30")
+    assert r.returncode == 0
+    assert "docker compose logs --tail 30 --timestamps --no-color" in log
+
+
+def test_stack_apply_and_readonly_mode(env) -> None:
+    r, log = call(env, "stack-apply app restart")
+    assert r.returncode == 0 and "docker compose restart" in log
+    (env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call(env, "stack-apply app up")
+    assert r.returncode != 0 and "readonly" in r.stderr
+    r, _ = call(env, "unit-restart docker")
+    assert r.returncode != 0 and "readonly" in r.stderr
+    r, _ = call(env, "stack-plan app")
+    assert r.returncode == 0
+
+
+def test_unit_restart(env) -> None:
+    r, log = call(env, "unit-restart docker")
+    assert r.returncode == 0 and "systemctl restart -- docker" in log
+
+
+def test_stack_apply_unsupported_action(env) -> None:
+    r, _ = call(env, "stack-apply app nuke")
+    assert r.returncode != 0 and "unsupported" in r.stderr
+
+
+
+def test_vitals_filters_virtual_filesystems(env) -> None:
+    _, log = call(env, "vitals")
+    df = next(line for line in log.splitlines() if line.startswith("df "))
+    assert "-x tmpfs" in df and "-x overlay" in df
+
+
+def test_triage_without_docker(env) -> None:
+    (env["bin"] / "docker").unlink()
+    # Hermetic PATH: system dirs could expose a real docker binary and daemon.
+    tools = env["bin"].parent / "tools"
+    tools.mkdir()
+    for name in ("env", "bash", "basename"):
+        (tools / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
+    r, log = call(env, "triage", path_tail=str(tools))
+    assert r.returncode == 0
+    assert "docker not installed" in r.stdout
+    assert "systemctl --failed" in log
+    assert not any(line.startswith("docker") for line in log.splitlines())
+
+
+def test_triage_checks_timers_and_oom(env) -> None:
+    r, log = call(env, "triage")
+    assert r.returncode == 0
+    assert "systemctl --failed --type=timer" in log
+    assert "journalctl -k" in log and "oom-kill" in log
+
+
+def test_unit_status(env) -> None:
+    r, log = call(env, "unit-status docker")
+    assert r.returncode == 0 and "systemctl status --no-pager -n 0 -- docker" in log
+    r, _ = call(env, "unit-status ../x")
+    assert r.returncode != 0 and "invalid identifier" in r.stderr
+
+
+def test_pve_status_runs_readonly_listings(env) -> None:
+    for name in ("qm", "pct", "pvesm", "zpool"):
+        p = env["bin"] / name
+        p.write_text(FAKE_BIN)
+        p.chmod(0o755)
+    r, log = call(env, "pve-status")
+    assert r.returncode == 0
+    for expected in ("qm list", "pct list", "pvesm status", "zpool status -x"):
+        assert expected in log
+
+
+def test_pve_status_without_pve_tools(env, tmp_path) -> None:
+    tools = tmp_path / "minimal"
+    tools.mkdir()
+    # Hermetic PATH: system dirs could expose real Proxmox binaries.
+    for name in ("env", "bash", "basename"):
+        (tools / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
+    r, _ = call(env, "pve-status", path_tail=str(tools))
+    assert r.returncode == 0 and "qm not installed" in r.stdout

@@ -1,0 +1,207 @@
+import asyncio
+
+import pytest
+
+from infra_agent_mcp import server
+from infra_agent_mcp.policy import PolicyError
+
+HOSTS = """
+hosts:
+  worker:
+    ssh_host: worker-ssh
+    tier: operational
+    allowed_stacks: [app]
+    allowed_units: [docker]
+    allowed_containers: [web]
+    restart_units: [docker]
+    role: app
+    tags: [docker]
+  core:
+    ssh_host: core-ssh
+    tier: critical
+    allowed_stacks: [mon]
+    restart_units: [docker]
+  vault:
+    ssh_host: vault-ssh
+    tier: sensitive
+    allowed_stacks: [vw]
+    allowed_units: [vector]
+"""
+
+
+class FakeProc:
+    def __init__(self, out=b"", err=b"", rc=0, hang=False):
+        self._out, self._err, self.returncode, self._hang = out, err, rc, hang
+        self.killed = False
+
+    async def communicate(self):
+        if self._hang:
+            await asyncio.sleep(10)
+        return self._out, self._err
+
+    def kill(self):
+        self.killed = True
+
+    async def wait(self):
+        return self.returncode
+
+
+@pytest.fixture
+def ssh(monkeypatch, tmp_path):
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(HOSTS)
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+    state = {"proc": FakeProc(b"ok"), "calls": []}
+
+    async def fake_exec(*cmd, **kwargs):
+        state["calls"].append(list(cmd))
+        if isinstance(state["proc"], Exception):
+            raise state["proc"]
+        return state["proc"]
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return state
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_list_hosts(ssh) -> None:
+    names = {h["name"] for h in run(server.list_hosts())}
+    assert names == {"worker", "core", "vault"}
+
+
+def test_vitals_builds_hardened_ssh_command(ssh) -> None:
+    assert run(server.host_vitals("worker")) == "ok"
+    cmd = ssh["calls"][0]
+    assert cmd[0] == "ssh" and cmd[-2:] == ["worker-ssh", "vitals"]
+    for flag in ("-T", "ClearAllForwardings=yes", "ServerAliveInterval=15", "BatchMode=yes"):
+        assert flag in cmd
+
+
+def test_unknown_host(ssh) -> None:
+    with pytest.raises(PolicyError, match="Configured: core, vault, worker"):
+        run(server.host_vitals("nope"))
+
+
+def test_triage(ssh) -> None:
+    run(server.service_triage("worker"))
+    assert ssh["calls"][0][-1] == "triage"
+
+
+def test_ssh_failure_and_redaction(ssh) -> None:
+    ssh["proc"] = FakeProc(b"", b"DB_PASSWORD=hunter2", rc=255)
+    with pytest.raises(RuntimeError, match=r"exit 255") as ei:
+        run(server.host_vitals("worker"))
+    assert "hunter2" not in str(ei.value)
+
+
+def test_timeout_kills_process(ssh, monkeypatch) -> None:
+    monkeypatch.setattr(server, "_SSH_TIMEOUT_S", 0.05)
+    ssh["proc"] = FakeProc(hang=True)
+    with pytest.raises(RuntimeError, match="Timed out"):
+        run(server.host_vitals("worker"))
+    assert ssh["proc"].killed
+
+
+def test_ssh_missing(ssh) -> None:
+    ssh["proc"] = FileNotFoundError()
+    with pytest.raises(RuntimeError, match="openssh-client"):
+        run(server.host_vitals("worker"))
+
+
+def test_truncation(ssh, monkeypatch) -> None:
+    monkeypatch.setenv("INFRA_AGENT_MAX_OUTPUT_CHARS", "10")
+    ssh["proc"] = FakeProc(b"x" * 50)
+    out = run(server.host_vitals("worker"))
+    assert out.startswith("x" * 10) and "[output truncated: 40 of 50" in out
+
+
+def test_service_logs_policies(ssh) -> None:
+    run(server.service_logs("worker", "web", "docker", lines=9999))
+    assert ssh["calls"][-1][-1] == "docker-logs web 500"
+    with pytest.raises(PolicyError, match="allowed_containers"):
+        run(server.service_logs("worker", "db", "docker"))
+    run(server.service_logs("worker", "docker", "journal", 5))
+    assert ssh["calls"][-1][-1] == "journal docker 5"
+    with pytest.raises(PolicyError, match="allowed_units"):
+        run(server.service_logs("worker", "ssh", "journal"))
+    # fail-closed: no allowed_units configured
+    with pytest.raises(PolicyError, match="none configured"):
+        run(server.service_logs("core", "docker", "journal"))
+    with pytest.raises(PolicyError):
+        run(server.service_logs("worker", "--follow", "docker"))
+
+
+def test_stack_logs_and_plan(ssh) -> None:
+    run(server.stack_logs("worker", "app", 0))
+    assert ssh["calls"][-1][-1] == "stack-logs app 1"
+    run(server.stack_plan("worker", "app"))
+    assert ssh["calls"][-1][-1] == "stack-plan app"
+    with pytest.raises(PolicyError, match="allowed: app"):
+        run(server.stack_plan("worker", "other"))
+
+
+def test_stack_apply_tiers(ssh) -> None:
+    run(server.stack_apply("worker", "app", "up"))
+    assert ssh["calls"][-1][-1] == "stack-apply app up"
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.stack_apply("core", "mon", "restart"))
+    run(server.stack_apply("core", "mon", "restart", confirm=True))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.stack_apply("vault", "vw", "restart", confirm=True))
+
+
+def test_unit_restart(ssh) -> None:
+    run(server.unit_restart("worker", "docker"))
+    assert ssh["calls"][-1][-1] == "unit-restart docker"
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.unit_restart("core", "docker"))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.unit_restart("vault", "vector", confirm=True))
+
+
+def test_annotations_and_instructions() -> None:
+    tools = {t.name: t for t in run(server.mcp.list_tools())}
+    read_only = (
+        "list_hosts", "host_vitals", "service_triage", "service_logs",
+        "unit_status", "stack_logs", "stack_plan", "pve_status",
+    )
+    for name in read_only:
+        assert tools[name].annotations.readOnlyHint is True
+    for name in ("stack_apply", "unit_restart"):
+        a = tools[name].annotations
+        assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
+    assert "list_hosts" in server.mcp.instructions
+
+
+def test_log_truncation_keeps_tail(ssh, monkeypatch) -> None:
+    monkeypatch.setenv("INFRA_AGENT_MAX_OUTPUT_CHARS", "10")
+    ssh["proc"] = FakeProc(b"a" * 40 + b"NEWESTLINE")
+    out = run(server.stack_logs("worker", "app", 5))
+    assert out.endswith("NEWESTLINE") and "[output truncated: 40 of 50" in out
+
+
+def test_list_hosts_containers_scope(ssh) -> None:
+    scopes = {h["name"]: h["containers_scope"] for h in run(server.list_hosts())}
+    assert set(scopes.values()) <= {"allowlist", "any"} and "allowlist" in scopes.values()
+
+
+def test_list_hosts_exposes_role_and_tags(ssh) -> None:
+    worker = next(h for h in run(server.list_hosts()) if h["name"] == "worker")
+    assert worker["role"] == "app" and worker["tags"] == ["docker"]
+
+
+def test_unit_status_policy(ssh) -> None:
+    run(server.unit_status("worker", "docker"))
+    assert ssh["calls"][-1][-1] == "unit-status docker"
+    with pytest.raises(PolicyError, match="allowed_units"):
+        run(server.unit_status("worker", "ssh"))
+    with pytest.raises(PolicyError):
+        run(server.unit_status("worker", "a;b"))
+
+
+def test_pve_status_command(ssh) -> None:
+    run(server.pve_status("worker"))
+    assert ssh["calls"][-1][-1] == "pve-status"

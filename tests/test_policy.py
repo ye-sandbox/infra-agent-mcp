@@ -4,6 +4,8 @@ from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
     check_stack_apply,
+    check_unit_restart,
+    load_hosts,
     redact_secrets,
     validate_identifier,
 )
@@ -11,7 +13,7 @@ from infra_agent_mcp.policy import (
 
 def test_validate_identifier_rejects_shell_injection() -> None:
     assert validate_identifier("whatsapp-api") == "whatsapp-api"
-    for bad in ("foo;rm -rf /", "../etc", "a && b", "$(whoami)", "a/b"):
+    for bad in ("foo;rm -rf /", "../etc", "a && b", "$(whoami)", "a/b", "-rf", "--follow", "a..b", ".hidden"):
         with pytest.raises(PolicyError):
             validate_identifier(bad)
 
@@ -43,3 +45,106 @@ def test_redact_secrets_masks_sensitive_lines() -> None:
     assert "xyz123" not in redacted
     assert "PORT=8080" in redacted
     assert "STATUS=healthy" in redacted
+
+
+def test_redact_preserves_key_names() -> None:
+    out = redact_secrets("DB_PASSWORD=supersecret\nAPI_KEY: xyz123")
+    assert "DB_PASSWORD=[REDACTED]" in out
+    assert "API_KEY: [REDACTED]" in out
+    assert "supersecret" not in out and "xyz123" not in out
+
+
+def test_redact_urls_tokens_and_private_keys() -> None:
+    raw = (
+        "conn postgres://admin:hunter2@db:5432/app\n"
+        "gh ghp_" + "a" * 36 + "\n"
+        "aws AKIAABCDEFGHIJKLMNOP\n"
+        "jwt eyJhbGciOi.eyJzdWIiOi.sig_nature\n"
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----\nafter"
+    )
+    out = redact_secrets(raw)
+    for leaked in ("hunter2", "ghp_", "AKIAABCDEFGHIJKLMNOP", "eyJhbGciOi", "MIIEabc"):
+        assert leaked not in out
+    assert "postgres://[REDACTED]@db:5432/app" in out
+    assert out.endswith("after")
+
+
+def test_load_hosts_new_fields(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text(
+        "hosts:\n  a:\n    ssh_host: a\n    tier: critical\n"
+        "    restart_units: [docker]\n    allowed_containers: [web]\n"
+    )
+    h = load_hosts(f)["a"]
+    assert h.restart_units == ("docker",) and h.allowed_containers == ("web",)
+
+
+def test_load_hosts_rejects_restart_units_on_sensitive(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("hosts:\n  a:\n    ssh_host: a\n    restart_units: [docker]\n")
+    with pytest.raises(PolicyError, match="restart_units"):
+        load_hosts(f)
+
+
+def test_example_inventory_loads() -> None:
+    from pathlib import Path
+
+    hosts = load_hosts(Path(__file__).resolve().parents[1] / "hosts.example.yaml")
+    assert hosts["backup-node"].tier == "sensitive" and hosts["backup-node"].restart_units == ()
+
+
+def test_load_hosts_role_and_tags(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text(
+        "hosts:\n  a:\n    ssh_host: a\n    role: proxmox\n    tags: [lxc, edge]\n"
+        "  b:\n    ssh_host: b\n"
+    )
+    hosts = load_hosts(f)
+    assert hosts["a"].role == "proxmox" and hosts["a"].tags == ("lxc", "edge")
+    assert hosts["b"].role == "" and hosts["b"].tags == ()
+
+
+def test_load_hosts_valid_and_defaults(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("hosts:\n  a:\n    ssh_host: box\n")
+    h = load_hosts(f)["a"]
+    assert h.tier == "sensitive" and h.allowed_stacks == () and h.ssh_host == "box"
+
+
+def test_load_hosts_missing_file(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_hosts(tmp_path / "nope.yaml")
+
+
+def test_load_hosts_invalid_tier(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("hosts:\n  a:\n    ssh_host: box\n    tier: god\n")
+    with pytest.raises(PolicyError, match="Invalid tier"):
+        load_hosts(f)
+
+
+def test_load_hosts_missing_ssh_host(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("hosts:\n  a:\n    tier: operational\n")
+    with pytest.raises(KeyError):
+        load_hosts(f)
+
+
+def test_load_hosts_empty_file(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("")
+    assert load_hosts(f) == {}
+
+
+def test_unit_restart_policy() -> None:
+    def mk(tier):
+        return HostConfig(name="h", ssh_host="h", tier=tier, restart_units=("docker",))
+
+    check_unit_restart(mk("operational"), "docker", confirm=False)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_unit_restart(mk("critical"), "docker", confirm=False)
+    check_unit_restart(mk("critical"), "docker", confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_unit_restart(mk("sensitive"), "docker", confirm=True)
+    with pytest.raises(PolicyError, match="restart_units"):
+        check_unit_restart(mk("operational"), "ssh", confirm=True)
