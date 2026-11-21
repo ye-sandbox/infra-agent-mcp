@@ -142,10 +142,10 @@ Add `infra-agent-mcp` to your MCP client configuration:
 |---|---|---|---|
 | `list_hosts` | Read-only | *(none)* | *(local YAML)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
-| `service_triage` | Read-only | `host: str` | `triage` |
+| `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
-| `host_network` | Read-only | `host: str` | `network-status` |
+| `host_network` | Read-only | `host: str`, `include_firewall=False` | `network-status [firewall]` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |

@@ -74,6 +74,21 @@ def test_triage_separates_unhealthy_query(env) -> None:
     assert len(docker) == 3
     assert any("health=unhealthy" in line and "status=" not in line for line in docker)
     assert all(not ("health=unhealthy" in line and "status=" in line) for line in docker)
+    assert "table " not in log
+    assert "running:" in r.stdout
+
+
+def test_triage_verbose_lists_running_without_image(env) -> None:
+    r, log = call(env, "triage verbose")
+    assert r.returncode == 0
+    assert "docker ps --format {{.Names}}\\t{{.Status}}" in log
+    assert "{{.Image}}" not in log
+    assert "table " not in log
+
+
+def test_triage_rejects_bad_args(env) -> None:
+    r, _ = call(env, "triage extra")
+    assert r.returncode != 0 and "usage" in r.stderr
 
 
 @pytest.mark.parametrize("bad", ["-rf", "a..b", "a;b", ".x", "a/b"])
@@ -199,8 +214,15 @@ def test_network_status_runs_readonly_listings(env) -> None:
         p.chmod(0o755)
     r, log = call(env, "network-status")
     assert r.returncode == 0
-    for expected in ("ss -tulpn", "ufw status", "nft list ruleset", "iptables -S", "fail2ban-client status"):
+    for expected in ("ss -tulpn", "ufw status", "fail2ban-client status"):
         assert expected in log
+    assert "nft list ruleset" not in log
+    assert "iptables -S" not in log
+
+    r_fw, log_fw = call(env, "network-status firewall")
+    assert r_fw.returncode == 0
+    for expected in ("ss -tulpn", "ufw status", "nft list ruleset", "iptables -S", "fail2ban-client status"):
+        assert expected in log_fw
 
 
 def test_network_status_without_tools(env, tmp_path) -> None:

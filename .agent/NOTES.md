@@ -22,11 +22,11 @@
 |---|---|---|---|
 | `list_hosts()` | *(local YAML only)* | All tiers | Reads `INFRA_AGENT_HOSTS` (default `hosts.yaml`). |
 | `host_vitals(host)` | `vitals` | All tiers | Read-only (`uptime`, `nproc`, `free -h`, `df -h`, `docker system df`). |
-| `service_triage(host)` | `triage` | All tiers | Read-only (`restarting`/`exited`, `unhealthy`, `running`, `systemctl --failed`, failed timers, 24h kernel OOM kills; container checks skipped if Docker is absent). |
+| `service_triage(host, verbose)` | `triage [verbose]` | All tiers | Read-only (`restarting`/`exited`, `unhealthy`, `running` count or `verbose` TSV without `Image`, `systemctl --failed`, failed timers, 24h kernel OOM kills; container checks skipped if Docker is absent). |
 | `service_logs(host, target, source, lines)` | `docker-logs <target> <lines>` / `journal <target> <lines>` | All tiers | `lines` clamped `1..500`; `journal` requires `target in allowed_units`. |
 | `unit_status(host, unit)` | `unit-status <unit>` | All tiers | `systemctl status -n 0`; requires `unit in allowed_units`. |
 | `pve_status(host)` | `pve-status` | All tiers | Read-only `qm list`, `pct list`, `pvesm status`, `zpool status -x`; each missing binary is skipped with a notice. |
-| `host_network(host)` | `network-status` | All tiers | Read-only `ss -tulpn`, `ufw status`, `nft list ruleset` / `iptables -S` (capped at 200 lines), `fail2ban-client status`; each missing binary is skipped with a notice. |
+| `host_network(host, include_firewall)` | `network-status [firewall]` | All tiers | Read-only `ss -tulpn`, `ufw status`, `fail2ban-client status`; `include_firewall=True` adds `nft list ruleset` / `iptables -S` (capped at 200 lines); each missing binary is skipped with a notice. |
 | `stack_logs(host, stack, lines)` | `stack-logs <stack> <lines>` | All tiers | `lines` clamped `1..500`; requires `stack in allowed_stacks`. |
 | `stack_plan(host, stack)` | `stack-plan <stack>` | All tiers | Runs `git status -sb`, `docker compose config --quiet`, `docker compose ps`. |
 | `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart", "pull-up")`; `pull-up` = `config --quiet` → `pull` → `up -d` (aborts on first failure). Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |

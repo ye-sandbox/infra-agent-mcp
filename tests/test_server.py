@@ -89,6 +89,8 @@ def test_unknown_host(ssh) -> None:
 def test_triage(ssh) -> None:
     run(server.service_triage("worker"))
     assert ssh["calls"][0][-1] == "triage"
+    run(server.service_triage("worker", verbose=True))
+    assert ssh["calls"][1][-1] == "triage verbose"
 
 
 def test_ssh_failure_and_redaction(ssh) -> None:
@@ -218,6 +220,8 @@ def test_unit_status_policy(ssh) -> None:
 def test_host_network_command(ssh) -> None:
     run(server.host_network("worker"))
     assert ssh["calls"][-1][-1] == "network-status"
+    run(server.host_network("worker", include_firewall=True))
+    assert ssh["calls"][-1][-1] == "network-status firewall"
 
 
 def test_pve_status_command(ssh) -> None:

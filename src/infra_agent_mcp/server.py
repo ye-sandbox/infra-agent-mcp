@@ -161,9 +161,13 @@ async def host_vitals(host: str) -> str:
 
 
 @mcp.tool(annotations=_READ)
-async def service_triage(host: str) -> str:
-    """Triage a host: failing Docker containers (if installed), failed units/timers, recent OOM kills."""
-    return await _run_remote(_get_host(host), "triage")
+async def service_triage(host: str, verbose: bool = False) -> str:
+    """Triage a host: failing Docker containers (if installed), failed units/timers, recent OOM kills.
+
+    By default summarizes running containers as a count to save tokens; pass verbose=True to list them.
+    """
+    cmd = "triage verbose" if verbose else "triage"
+    return await _run_remote(_get_host(host), cmd)
 
 
 @mcp.tool(annotations=_READ)
@@ -173,9 +177,13 @@ async def pve_status(host: str) -> str:
 
 
 @mcp.tool(annotations=_READ)
-async def host_network(host: str) -> str:
-    """Network exposure overview: listening sockets (`ss -tulpn`), firewall rules, fail2ban status."""
-    return await _run_remote(_get_host(host), "network-status")
+async def host_network(host: str, include_firewall: bool = False) -> str:
+    """Network exposure overview: listening sockets (`ss -tulpn`), ufw and fail2ban status.
+
+    Pass include_firewall=True to also dump `nft list ruleset` and `iptables -S` (capped at 200 lines).
+    """
+    cmd = "network-status firewall" if include_firewall else "network-status"
+    return await _run_remote(_get_host(host), cmd)
 
 
 @mcp.tool(annotations=_READ)

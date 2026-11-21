@@ -98,18 +98,29 @@ case "$subcmd" in
         ;;
 
     triage)
+        triage_verbose=0
+        if [[ ${#args[@]} -eq 2 && "${args[1]}" == "verbose" ]]; then
+            triage_verbose=1
+        elif [[ ${#args[@]} -ne 1 ]]; then
+            fail "usage: triage [verbose]"
+        fi
         if command -v docker >/dev/null 2>&1; then
             echo "=== FAILED CONTAINERS (restarting/exited) ==="
             docker ps -a \
                 --filter "status=restarting" \
                 --filter "status=exited" \
-                --format 'table {{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
             echo "=== UNHEALTHY CONTAINERS ==="
             docker ps \
                 --filter "health=unhealthy" \
-                --format 'table {{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
             echo "=== RUNNING CONTAINERS ==="
-            docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 || true
+            if (( triage_verbose )); then
+                docker ps --format '{{.Names}}\t{{.Status}}' 2>&1 || true
+            else
+                running_count=$(docker ps -q 2>/dev/null | wc -l | tr -d '[:space:]')
+                echo "running: ${running_count:-0} containers (pass verbose=True to list)"
+            fi
         else
             echo "=== DOCKER ==="
             echo "docker not installed on this host; container checks skipped"
@@ -130,21 +141,29 @@ case "$subcmd" in
         ;;
 
     network-status)
-        [[ ${#args[@]} -eq 1 ]] || fail "usage: network-status"
-        # INVARIANT: list/status verbs only; firewall output is capped to bound nft rulesets.
+        include_firewall=0
+        if [[ ${#args[@]} -eq 2 && "${args[1]}" == "firewall" ]]; then
+            include_firewall=1
+        elif [[ ${#args[@]} -ne 1 ]]; then
+            fail "usage: network-status [firewall]"
+        fi
+        # INVARIANT: list/status verbs only; firewall rulesets are opt-in and capped to avoid
+        # dumping large Docker iptables/nft chains on routine port checks.
         optional_section "LISTENING SOCKETS (ss -tulpn)" ss -tulpn
         optional_section "FIREWALL (ufw status)" ufw status
-        echo "=== FIREWALL (nft list ruleset) ==="
-        if command -v nft >/dev/null 2>&1; then
-            nft list ruleset 2>&1 | head -n 200 || true
-        else
-            echo "nft not installed on this host; skipped"
-        fi
-        echo "=== FIREWALL (iptables -S) ==="
-        if command -v iptables >/dev/null 2>&1; then
-            iptables -S 2>&1 | head -n 200 || true
-        else
-            echo "iptables not installed on this host; skipped"
+        if (( include_firewall )); then
+            echo "=== FIREWALL (nft list ruleset) ==="
+            if command -v nft >/dev/null 2>&1; then
+                nft list ruleset 2>&1 | head -n 200 || true
+            else
+                echo "nft not installed on this host; skipped"
+            fi
+            echo "=== FIREWALL (iptables -S) ==="
+            if command -v iptables >/dev/null 2>&1; then
+                iptables -S 2>&1 | head -n 200 || true
+            else
+                echo "iptables not installed on this host; skipped"
+            fi
         fi
         optional_section "FAIL2BAN (fail2ban-client status)" fail2ban-client status
         ;;
