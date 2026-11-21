@@ -62,11 +62,19 @@ my-app=/opt/stacks/my-app
 monitoring=/opt/stacks/monitoring
 ```
 
-2. Create a dedicated `ai-agent` user, install [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example) to `/etc/sudoers.d/ai-agent` (preserving `SSH_ORIGINAL_COMMAND`), and lock down `~ai-agent/.ssh/authorized_keys`:
+2. Provision the dedicated `ai-agent` user, `/etc/sudoers.d/ai-agent` (from [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example), validated with `visudo -cf`) and a locked-down `~ai-agent/.ssh/authorized_keys` in one idempotent step. Pass a local public-key file; re-running replaces the key rather than appending:
+
+```bash
+deploy/install-remote.sh admin@host --setup-user ~/path/to/mcp-agent.pub [--readonly]
+```
+
+The resulting `authorized_keys` entry is:
 
 ```text
 command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
 ```
+
+`--readonly` also writes `/etc/infra-agent-ctl/mode` (see step 3).
 
 3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart`, `docker-prune` and `pve-guest`):
 

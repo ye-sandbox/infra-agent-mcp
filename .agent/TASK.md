@@ -7,8 +7,7 @@
 
 ## Active Task
 
-- [ ] **[07.1]** Add idempotent `--setup-user` flag to `deploy/install-remote.sh` for `ai-agent` user, `sudoers`, and `ForceCommand` setup — `[deploy]`
-  - [ ] Plan approval
+*(none — promote next task)*
 
 ---
 
@@ -33,6 +32,7 @@
 | [05.2] | Add scoped `pve_guest_action` with two-sided `allowed_vmids` allowlist and `confirm` rules | `f2abfda` | 2026-11-21 |
 | [06.1] | Add read-only `host_network` tool and `network-status` dispatcher command | `723c9c3` | 2026-11-21 |
 | [06.2] | Add `docker_prune` tool and atomic `pull-up` action in `stack_apply` | `cb5e476` | 2026-11-21 |
+| [07.1] | Add idempotent `--setup-user` to `deploy/install-remote.sh` | `PENDING` | 2026-11-21 |
 
 ---
 
