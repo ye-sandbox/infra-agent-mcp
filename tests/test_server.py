@@ -167,7 +167,7 @@ def test_annotations_and_instructions() -> None:
     tools = {t.name: t for t in run(server.mcp.list_tools())}
     read_only = (
         "list_hosts", "host_vitals", "service_triage", "service_logs",
-        "unit_status", "stack_logs", "stack_plan", "pve_status",
+        "unit_status", "stack_logs", "stack_plan", "pve_status", "host_network",
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
@@ -201,6 +201,11 @@ def test_unit_status_policy(ssh) -> None:
         run(server.unit_status("worker", "ssh"))
     with pytest.raises(PolicyError):
         run(server.unit_status("worker", "a;b"))
+
+
+def test_host_network_command(ssh) -> None:
+    run(server.host_network("worker"))
+    assert ssh["calls"][-1][-1] == "network-status"
 
 
 def test_pve_status_command(ssh) -> None:

@@ -33,6 +33,17 @@ validate_uint() {
     fi
 }
 
+# INVARIANT: strictly read-only listings; each tool is optional so hosts lacking it
+# degrade to a notice instead of failing the whole call.
+optional_section() {
+    echo "=== $1 ==="
+    if command -v "$2" >/dev/null 2>&1; then
+        "${@:2}" 2>&1 || true
+    else
+        echo "$2 not installed on this host; skipped"
+    fi
+}
+
 resolve_stack_dir() {
     local stack="$1"
     validate_ident "$stack"
@@ -112,20 +123,30 @@ case "$subcmd" in
         ;;
 
     pve-status)
-        # INVARIANT: strictly read-only listings; each tool is optional so non-PVE hosts
-        # (or PVE hosts without ZFS) degrade to a notice instead of failing the call.
-        pve_section() {
-            echo "=== $1 ==="
-            if command -v "$2" >/dev/null 2>&1; then
-                "${@:2}" 2>&1 || true
-            else
-                echo "$2 not installed on this host; skipped"
-            fi
-        }
-        pve_section "VMS (qm list)" qm list
-        pve_section "CONTAINERS (pct list)" pct list
-        pve_section "STORAGE (pvesm status)" pvesm status
-        pve_section "ZFS HEALTH (zpool status -x)" zpool status -x
+        optional_section "VMS (qm list)" qm list
+        optional_section "CONTAINERS (pct list)" pct list
+        optional_section "STORAGE (pvesm status)" pvesm status
+        optional_section "ZFS HEALTH (zpool status -x)" zpool status -x
+        ;;
+
+    network-status)
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: network-status"
+        # INVARIANT: list/status verbs only; firewall output is capped to bound nft rulesets.
+        optional_section "LISTENING SOCKETS (ss -tulpn)" ss -tulpn
+        optional_section "FIREWALL (ufw status)" ufw status
+        echo "=== FIREWALL (nft list ruleset) ==="
+        if command -v nft >/dev/null 2>&1; then
+            nft list ruleset 2>&1 | head -n 200 || true
+        else
+            echo "nft not installed on this host; skipped"
+        fi
+        echo "=== FIREWALL (iptables -S) ==="
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -S 2>&1 | head -n 200 || true
+        else
+            echo "iptables not installed on this host; skipped"
+        fi
+        optional_section "FAIL2BAN (fail2ban-client status)" fail2ban-client status
         ;;
 
     pve-guest)

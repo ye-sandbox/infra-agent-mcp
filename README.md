@@ -137,6 +137,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_triage` | Read-only | `host: str` | `triage` |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
+| `host_network` | Read-only | `host: str` | `network-status` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |

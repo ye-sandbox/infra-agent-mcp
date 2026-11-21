@@ -172,6 +172,12 @@ async def pve_status(host: str) -> str:
 
 
 @mcp.tool(annotations=_READ)
+async def host_network(host: str) -> str:
+    """Network exposure overview: listening sockets (`ss -tulpn`), firewall rules, fail2ban status."""
+    return await _run_remote(_get_host(host), "network-status")
+
+
+@mcp.tool(annotations=_READ)
 async def service_logs(
     host: str,
     target: str,

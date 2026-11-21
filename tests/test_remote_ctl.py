@@ -164,6 +164,32 @@ def test_unit_status(env) -> None:
     assert r.returncode != 0 and "invalid identifier" in r.stderr
 
 
+def test_network_status_runs_readonly_listings(env) -> None:
+    for name in ("ss", "ufw", "nft", "iptables", "fail2ban-client"):
+        p = env["bin"] / name
+        p.write_text(FAKE_BIN)
+        p.chmod(0o755)
+    r, log = call(env, "network-status")
+    assert r.returncode == 0
+    for expected in ("ss -tulpn", "ufw status", "nft list ruleset", "iptables -S", "fail2ban-client status"):
+        assert expected in log
+
+
+def test_network_status_without_tools(env, tmp_path) -> None:
+    tools = tmp_path / "minimal"
+    tools.mkdir()
+    for name in ("env", "bash", "basename", "head"):
+        (tools / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
+    r, _ = call(env, "network-status", path_tail=str(tools))
+    assert r.returncode == 0
+    assert "ss not installed" in r.stdout and "fail2ban-client not installed" in r.stdout
+
+
+def test_network_status_rejects_args(env) -> None:
+    r, _ = call(env, "network-status extra")
+    assert r.returncode != 0 and "usage" in r.stderr
+
+
 def test_pve_status_runs_readonly_listings(env) -> None:
     for name in ("qm", "pct", "pvesm", "zpool"):
         p = env["bin"] / name
