@@ -7,7 +7,7 @@
 
 ## Active Task
 
-- [ ] **[06.1]** Add read-only `host_network` tool (`ss -tulpn`, firewall summary, `fail2ban` status) for Oracle/public VPS diagnostics — `[remote, mcp, tests]`
+- [ ] **[06.2]** Add `docker_prune` (dangling images/build cache only) and atomic `pull-up` action in `stack_apply` — `[policy, remote, mcp, tests]`
   - [ ] Plan approval
 
 ---
@@ -31,12 +31,12 @@
 | [03.2] | Harden deploy scripts, update `README.md`, and configure `ruff` | `6b9e9c8` | 2026-11-21 |
 | [05.1] | Add read-only `pve_status` tool and `pve-status` dispatcher command | `6b9e9c8` | 2026-11-21 |
 | [05.2] | Add scoped `pve_guest_action` with two-sided `allowed_vmids` allowlist and `confirm` rules | `f2abfda` | 2026-11-21 |
+| [06.1] | Add read-only `host_network` tool and `network-status` dispatcher command | `723c9c3` | 2026-11-21 |
 
 ---
 
 ## Backlog (Upcoming, in priority order)
 
-- [ ] **[06.2]** Add `docker_prune` (dangling images/build cache only) and atomic `pull-up` action in `stack_apply` — `[policy, remote, mcp, tests]`
 - [ ] **[07.1]** Add idempotent `--setup-user` flag to `deploy/install-remote.sh` for `ai-agent` user, `sudoers`, and `ForceCommand` setup — `[deploy]`
 
 ---
