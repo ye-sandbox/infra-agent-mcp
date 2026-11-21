@@ -3,6 +3,7 @@ import pytest
 from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
+    check_pve_guest_action,
     check_stack_apply,
     check_unit_restart,
     load_hosts,
@@ -148,3 +149,40 @@ def test_unit_restart_policy() -> None:
         check_unit_restart(mk("sensitive"), "docker", confirm=True)
     with pytest.raises(PolicyError, match="restart_units"):
         check_unit_restart(mk("operational"), "ssh", confirm=True)
+
+
+def test_pve_guest_action_policy() -> None:
+    def mk(tier):
+        return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
+
+    check_pve_guest_action(mk("operational"), 101, "start", confirm=False)
+    for action in ("stop", "reboot"):
+        with pytest.raises(PolicyError, match="confirm"):
+            check_pve_guest_action(mk("operational"), 101, action, confirm=False)
+        check_pve_guest_action(mk("operational"), 101, action, confirm=True)
+    with pytest.raises(PolicyError, match="confirm"):
+        check_pve_guest_action(mk("critical"), 101, "start", confirm=False)
+    check_pve_guest_action(mk("critical"), 101, "start", confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_pve_guest_action(mk("sensitive"), 101, "start", confirm=True)
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        check_pve_guest_action(mk("operational"), 999, "start", confirm=True)
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        check_pve_guest_action(mk("operational"), 5, "start", confirm=True)
+    with pytest.raises(PolicyError, match="Unsupported"):
+        check_pve_guest_action(mk("operational"), 101, "destroy", confirm=True)
+
+
+def test_load_hosts_allowed_vmids(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text("hosts:\n  a:\n    ssh_host: a\n    tier: operational\n    allowed_vmids: [101, 200]\n")
+    assert load_hosts(f)["a"].allowed_vmids == (101, 200)
+    for body, match in (
+        ("tier: sensitive\n    allowed_vmids: [101]", "allowed_vmids"),
+        ("tier: operational\n    allowed_vmids: [\"101\"]", "invalid allowed_vmids"),
+        ("tier: operational\n    allowed_vmids: [5]", "invalid allowed_vmids"),
+        ("tier: operational\n    allowed_vmids: 101", "must be a list"),
+    ):
+        f.write_text(f"hosts:\n  a:\n    ssh_host: a\n    {body}\n")
+        with pytest.raises(PolicyError, match=match):
+            load_hosts(f)

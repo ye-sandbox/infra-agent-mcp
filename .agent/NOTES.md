@@ -29,12 +29,14 @@
 | `stack_logs(host, stack, lines)` | `stack-logs <stack> <lines>` | All tiers | `lines` clamped `1..500`; requires `stack in allowed_stacks`. |
 | `stack_plan(host, stack)` | `stack-plan <stack>` | All tiers | Runs `git status -sb`, `docker compose config --quiet`, `docker compose ps`. |
 | `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart")`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
+| `pve_guest_action(host, vmid, action, confirm)` | `pve-guest <vmid> <action>` | `operational` (`start` direct; `stop`/`reboot` need `confirm=True`) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("start", "stop", "reboot")`; `vmid` 100..999999999 in `allowed_vmids` AND remote `/etc/infra-agent-ctl/vmids.conf` (missing file denies). Blocked if `mode` == `readonly`. |
 | `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 
 ### 2. Cross-Boundary Security Invariants
 
 - **Identifier Regex:** `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` + reject `".."` MUST match identically in [`src/infra_agent_mcp/policy.py`](../src/infra_agent_mcp/policy.py) (`validate_identifier`) and [`remote/infra-agent-ctl`](../remote/infra-agent-ctl) (`validate_ident`).
 - **Output Guardrails:** All remote output passes through `redact_secrets()` before `_truncate()` (log tools keep the tail, others the head; `INFRA_AGENT_MAX_OUTPUT_CHARS`, default `32000`).
+- **VMID Bounds:** `100..999999999` MUST match in `policy.py` (`_VMID_MIN`/`_VMID_MAX`) and `remote/infra-agent-ctl` (`validate_vmid`).
 - **SSH Hardening:** `_run_remote` enforces `-T`, `ConnectTimeout=5`, `BatchMode=yes`, `ClearAllForwardings=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=2`, and `60s` asyncio timeout.
 
 ---

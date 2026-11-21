@@ -52,7 +52,7 @@ uv run pytest
 1. Install the dispatcher and optional `stacks.conf` over SSH `stdin`:
 
 ```bash
-deploy/install-remote.sh admin@host stacks.conf
+deploy/install-remote.sh admin@host stacks.conf [vmids.conf]
 ```
 
 `/etc/infra-agent-ctl/stacks.conf` maps stack identifiers to absolute Compose directories (`name=/absolute/path`, one per line):
@@ -68,7 +68,7 @@ monitoring=/opt/stacks/monitoring
 command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
 ```
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply` and `unit-restart`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart` and `pve-guest`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -96,6 +96,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `allowed_containers` | List of Docker containers permitted for `service_logs` (`[]` = any container; `list_hosts` reports this as `containers_scope: "any"`) | `[]` |
 | `role` | Optional free-text label shown in `list_hosts` (informational, not used by policy) | `""` |
 | `tags` | Optional list of labels shown in `list_hosts` (informational, not used by policy) | `[]` |
+| `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
 
 ### Tier Policy Matrix
@@ -140,6 +141,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
 | `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"`, `confirm=False` | `stack-apply` |
+| `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 
 ## Development

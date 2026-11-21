@@ -14,6 +14,7 @@ hosts:
     allowed_units: [docker]
     allowed_containers: [web]
     restart_units: [docker]
+    allowed_vmids: [101]
     role: app
     tags: [docker]
   core:
@@ -170,7 +171,7 @@ def test_annotations_and_instructions() -> None:
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
-    for name in ("stack_apply", "unit_restart"):
+    for name in ("stack_apply", "unit_restart", "pve_guest_action"):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
     assert "list_hosts" in server.mcp.instructions
@@ -205,3 +206,14 @@ def test_unit_status_policy(ssh) -> None:
 def test_pve_status_command(ssh) -> None:
     run(server.pve_status("worker"))
     assert ssh["calls"][-1][-1] == "pve-status"
+
+
+def test_pve_guest_action_policy_and_command(ssh) -> None:
+    run(server.pve_guest_action("worker", 101, "start"))
+    assert ssh["calls"][-1][-1] == "pve-guest 101 start"
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.pve_guest_action("worker", 101, "stop"))
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        run(server.pve_guest_action("worker", 102, "start", confirm=True))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.pve_guest_action("vault", 101, "start", confirm=True))

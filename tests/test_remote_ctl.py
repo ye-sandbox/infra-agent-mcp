@@ -183,3 +183,72 @@ def test_pve_status_without_pve_tools(env, tmp_path) -> None:
         (tools / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
     r, _ = call(env, "pve-status", path_tail=str(tools))
     assert r.returncode == 0 and "qm not installed" in r.stdout
+
+
+FAKE_PVE_TOOL = """#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$FAKE_LOG"
+# 'status <vmid>' succeeds only for the vmid this tool "owns"; other verbs always succeed.
+if [[ "$1" == status ]]; then
+    [[ "$2" == "$OWNED_VMID" ]]
+fi
+"""
+
+
+@pytest.fixture
+def pve_env(env):
+    for name in ("qm", "pct"):
+        p = env["bin"] / name
+        p.write_text(FAKE_PVE_TOOL.replace("$OWNED_VMID", f"${{OWNED_{name.upper()}:-0}}"))
+        p.chmod(0o755)
+    (env["conf"] / "vmids.conf").write_text("101\n102\n")
+    return env
+
+
+def call_pve(env, command, **owned):
+    e = {
+        "PATH": f"{env['bin']}:/usr/bin:/bin",
+        "FAKE_LOG": str(env["log"]),
+        "USER": "tester",
+        "SSH_ORIGINAL_COMMAND": command,
+        **{f"OWNED_{k.upper()}": v for k, v in owned.items()},
+    }
+    r = subprocess.run([BASH, str(env["script"])], env=e, capture_output=True, text=True, check=False)
+    return r, env["log"].read_text()
+
+
+def test_pve_guest_uses_qm_for_vm(pve_env) -> None:
+    r, log = call_pve(pve_env, "pve-guest 101 reboot", qm="101")
+    assert r.returncode == 0 and "qm reboot 101" in log and "pct reboot" not in log
+
+
+def test_pve_guest_uses_pct_for_container(pve_env) -> None:
+    r, log = call_pve(pve_env, "pve-guest 102 stop", pct="102")
+    assert r.returncode == 0 and "pct stop 102" in log
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("pve-guest 999 start", "not in allowlist"),
+        ("pve-guest 101 destroy", "unsupported pve-guest action"),
+        ("pve-guest 5 start", "invalid vmid"),
+        ("pve-guest 1x1 start", "invalid vmid"),
+        ("pve-guest 101", "usage"),
+    ],
+)
+def test_pve_guest_denials(pve_env, command, message) -> None:
+    r, log = call_pve(pve_env, command, qm="101")
+    assert r.returncode != 0 and message in r.stderr
+    assert "qm start" not in log and "qm destroy" not in log
+
+
+def test_pve_guest_denied_without_vmids_conf(pve_env) -> None:
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r, _ = call_pve(pve_env, "pve-guest 101 start", qm="101")
+    assert r.returncode != 0 and "vmids config not found" in r.stderr
+
+
+def test_pve_guest_blocked_in_readonly_mode(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call_pve(pve_env, "pve-guest 101 start", qm="101")
+    assert r.returncode != 0 and "readonly" in r.stderr

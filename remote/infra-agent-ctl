@@ -7,6 +7,7 @@ set -euo pipefail
 AUDIT_TAG="infra-agent-ctl"
 STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
 MODE_FILE="/etc/infra-agent-ctl/mode"
+VMIDS_CONFIG="/etc/infra-agent-ctl/vmids.conf"
 
 log_audit() {
     logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
@@ -42,6 +43,20 @@ resolve_stack_dir() {
     [[ -n "$dir" ]] || fail "stack '$stack' not in allowlist"
     [[ -d "$dir" ]] || fail "stack directory does not exist: $dir"
     echo "$dir"
+}
+
+# INVARIANT: bounds must stay identical to _VMID_MIN/_VMID_MAX in policy.py.
+validate_vmid() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[0-9]+$ ]] || (( ${#val} > 9 )) || (( 10#$val < 100 )); then
+        fail "invalid vmid (100..999999999): $val"
+    fi
+}
+
+# INVARIANT: second, independent allowlist (one vmid per line); a missing file denies everything.
+require_vmid_allowed() {
+    [[ -f "$VMIDS_CONFIG" ]] || fail "vmids config not found ($VMIDS_CONFIG)"
+    grep -qxF -- "$1" "$VMIDS_CONFIG" || fail "vmid '$1' not in allowlist"
 }
 
 require_writable() {
@@ -111,6 +126,29 @@ case "$subcmd" in
         pve_section "CONTAINERS (pct list)" pct list
         pve_section "STORAGE (pvesm status)" pvesm status
         pve_section "ZFS HEALTH (zpool status -x)" zpool status -x
+        ;;
+
+    pve-guest)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: pve-guest <vmid> <start|stop|reboot>"
+        require_writable
+        vmid="${args[1]}"
+        action="${args[2]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        case "$action" in
+            start|stop|reboot) ;;
+            *) fail "unsupported pve-guest action: $action" ;;
+        esac
+        require_vmid_allowed "$vmid"
+        if qm status "$vmid" >/dev/null 2>&1; then
+            guest_tool=qm
+        elif pct status "$vmid" >/dev/null 2>&1; then
+            guest_tool=pct
+        else
+            fail "no VM or container with vmid $vmid"
+        fi
+        "$guest_tool" "$action" "$vmid"
+        "$guest_tool" status "$vmid" || true
         ;;
 
     docker-logs)

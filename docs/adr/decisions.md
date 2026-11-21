@@ -31,3 +31,10 @@ type: architectural-decision-log
 - **Decision:** Enforce allowlists, risk tiers (`operational`, `critical`, `sensitive`), secret redaction, and output truncation locally in `infra_agent_mcp.policy` / `server.py`, and enforce a second independent boundary remotely via SSH `ForceCommand` in `remote/infra-agent-ctl` (strict identifier validation, `/etc/infra-agent-ctl/stacks.conf`, optional `/etc/infra-agent-ctl/mode` `readonly`, and `syslog` auditing).
 - **Alternatives Considered:** Executing raw SSH commands from the MCP server with prompt-only guardrails (rejected: high blast radius on prompt injection or agent mistake).
 - **Consequences:** Both layers must keep identifier validation (`_IDENT_RE` / `validate_ident`) and subcommand names synchronized.
+
+### [2026-11-21] Two-Sided VMID Allowlist and Confirm Rule for Proxmox Guest Actions
+
+- **Context:** `pve_guest_action` can interrupt VMs/LXC that host other workloads.
+- **Decision:** Require the VMID in `allowed_vmids` (local policy) and in remote `/etc/infra-agent-ctl/vmids.conf` (missing file denies). `start` is direct on `operational` hosts; `stop`/`reboot` require `confirm=True` on every tier; `critical` requires it for all actions; `sensitive` is denied and rejects `allowed_vmids` at load.
+- **Alternatives Considered:** Uniform tier rules matching `unit_restart` (rejected: allows unconfirmed `stop`).
+- **Consequences:** Operators maintain `vmids.conf` alongside `hosts.yaml`; `deploy/install-remote.sh` accepts it as an optional third argument.

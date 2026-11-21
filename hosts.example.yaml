@@ -3,7 +3,7 @@
 #   operational: read + scoped stack_apply (up, pull, restart) on allowed stacks
 #   critical:    read + stack_plan; stack_apply requires confirm=true
 #   sensitive:   strictly read-only; stack_apply and unit_restart are always refused
-#                (restart_units is rejected on sensitive hosts)
+#                (restart_units and allowed_vmids are rejected on sensitive hosts)
 
 hosts:
   app-worker:
@@ -16,6 +16,12 @@ hosts:
     allowed_units:
       - docker
     allowed_containers: []  # optional; empty = any container may be inspected
+
+  pve-node:
+    ssh_host: pve-node
+    tier: operational
+    role: proxmox
+    allowed_vmids: [101, 102]  # pve_guest_action; mirror in /etc/infra-agent-ctl/vmids.conf
 
   core-infra:
     ssh_host: core-infra

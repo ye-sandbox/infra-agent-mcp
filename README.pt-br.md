@@ -131,6 +131,7 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 |---|---|---|---|
 | `list_hosts` | Read-only | *(nenhum)* | *(YAML local)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
+| `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `service_triage` | Read-only | `host: str` | `triage` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |

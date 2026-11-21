@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
+    check_pve_guest_action,
     check_stack_apply,
     check_unit_restart,
     load_hosts,
@@ -245,6 +246,19 @@ async def unit_restart(host: str, unit: str, confirm: bool = False) -> str:
     cfg = _get_host(host)
     check_unit_restart(cfg, unit, confirm)
     return await _run_remote(cfg, f"unit-restart {unit}")
+
+
+@mcp.tool(annotations=_WRITE)
+async def pve_guest_action(
+    host: str,
+    vmid: int,
+    action: Literal["start", "stop", "reboot"],
+    confirm: bool = False,
+) -> str:
+    """Start, stop or reboot an allowlisted Proxmox guest (allowed_vmids); stop/reboot need confirm=True."""
+    cfg = _get_host(host)
+    check_pve_guest_action(cfg, vmid, action, confirm)
+    return await _run_remote(cfg, f"pve-guest {vmid} {action}")
 
 
 def main() -> None:

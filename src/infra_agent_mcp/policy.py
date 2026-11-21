@@ -30,6 +30,10 @@ _KEY_VALUE_RE = re.compile(
     r"[\w.\-\"']*\s*[:=]\s*)(?!\[REDACTED\])\S.*"
 )
 
+# INVARIANT: VMID bounds must stay identical to validate_vmid() in remote/infra-agent-ctl.
+_VMID_MIN = 100
+_VMID_MAX = 999_999_999
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -46,9 +50,25 @@ class HostConfig:
         default_factory=tuple
     )  # empty = any container
     restart_units: tuple[str, ...] = field(default_factory=tuple)
+    allowed_vmids: tuple[int, ...] = field(default_factory=tuple)
     # Informational metadata only: never consulted by any policy check.
     role: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _parse_vmids(host: str, raw: object) -> tuple[int, ...]:
+    """Parse allowed_vmids, failing closed on anything that is not a valid Proxmox VMID."""
+    vmids: list[int] = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, bool) or not isinstance(item, int) or not _VMID_MIN <= item <= _VMID_MAX:
+            raise PolicyError(
+                f"Host '{host}': invalid allowed_vmids entry '{item}' "
+                f"(integers {_VMID_MIN}..{_VMID_MAX} only)."
+            )
+        vmids.append(item)
+    if raw is not None and not isinstance(raw, list):
+        raise PolicyError(f"Host '{host}': allowed_vmids must be a list of integers.")
+    return tuple(vmids)
 
 
 def load_hosts(config_path: Path) -> dict[str, HostConfig]:
@@ -69,6 +89,13 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
                 f"Host '{name}' is tier 'sensitive' (read-only): remove restart_units "
                 "or change the tier to 'critical' or 'operational'."
             )
+        vmids = _parse_vmids(name, cfg.get("allowed_vmids"))
+        # INVARIANT: same rationale as restart_units; pve_guest_action refuses sensitive hosts.
+        if tier == "sensitive" and vmids:
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove allowed_vmids "
+                "or change the tier to 'critical' or 'operational'."
+            )
         hosts[name] = HostConfig(
             name=name,
             ssh_host=cfg["ssh_host"],
@@ -77,6 +104,7 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
             allowed_units=tuple(cfg.get("allowed_units") or ()),
             allowed_containers=tuple(cfg.get("allowed_containers") or ()),
             restart_units=tuple(cfg.get("restart_units") or ()),
+            allowed_vmids=vmids,
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
@@ -125,6 +153,29 @@ def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
     if host.tier == "critical" and not confirm:
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing service_logs."
+        )
+
+
+def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bool) -> None:
+    """Enforce per-tier policy for Proxmox guest start/stop/reboot."""
+    if action not in ("start", "stop", "reboot"):
+        raise PolicyError(f"Unsupported guest action: '{action}' (use start, stop or reboot).")
+    if isinstance(vmid, bool) or not _VMID_MIN <= vmid <= _VMID_MAX:
+        raise PolicyError(f"Invalid vmid: '{vmid}' (integers {_VMID_MIN}..{_VMID_MAX} only).")
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': guest actions are disabled."
+        )
+    if vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+        raise PolicyError(
+            f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
+        )
+    # INVARIANT: stop/reboot interrupt running workloads, so they need confirm even on operational.
+    if (host.tier == "critical" or action != "start") and not confirm:
+        raise PolicyError(
+            f"Guest action '{action}' on tier '{host.tier}' host '{host.name}' requires "
+            "confirm=True after reviewing pve_status."
         )
 
 
