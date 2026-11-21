@@ -16,20 +16,20 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
-| [01.1] | Harden remote dispatcher triage, stack lookup, identifier validation, and readonly mode | `4aa2623` | 2026-11-21 |
-| [01.2] | Harden local identifier validation, secret redaction, and HostConfig fields | `4aa2623` | 2026-11-21 |
-| [01.3] | Fix fail-open in `allowed_units` and add configurable output truncation | `4aa2623` | 2026-11-21 |
-| [02.1] | Migrate SSH calls to `asyncio` with hardening flags and actionable errors | `4aa2623` | 2026-11-21 |
-| [02.2] | Add `ToolAnnotations` and `FastMCP` workflow instructions | `4aa2623` | 2026-11-21 |
-| [02.3] | Add `stack_logs`, `unit_restart`, and enriched `vitals` tools | `4aa2623` | 2026-11-21 |
-| [03.1] | Expand unit and integration tests for policy, MCP server, and remote dispatcher | `4aa2623` | 2026-11-21 |
-| [02.4] | Reject `restart_units` on `sensitive` hosts at load; align `hosts.example.yaml` and README | `4aa2623` | 2026-11-21 |
-| [02.5] | Add `containers_scope` to `list_hosts`; keep tail when truncating log output | `4aa2623` | 2026-11-21 |
-| [02.6] | Add optional `role` / `tags` metadata to `HostConfig` and `list_hosts` | `4aa2623` | 2026-11-21 |
-| [04.1] | Make `triage` Docker-optional and filter virtual filesystems in `vitals` | `4aa2623` | 2026-11-21 |
-| [04.2] | Add read-only `unit_status` tool and failed-timer / OOM checks in `triage` | `4aa2623` | 2026-11-21 |
-| [03.2] | Harden deploy scripts, update `README.md`, and configure `ruff` | `4aa2623` | 2026-11-21 |
-| [05.1] | Add read-only `pve_status` tool and `pve-status` dispatcher command | `4aa2623` | 2026-11-21 |
+| [01.1] | Harden remote dispatcher triage, stack lookup, identifier validation, and readonly mode | `6b9e9c8` | 2026-11-21 |
+| [01.2] | Harden local identifier validation, secret redaction, and HostConfig fields | `6b9e9c8` | 2026-11-21 |
+| [01.3] | Fix fail-open in `allowed_units` and add configurable output truncation | `6b9e9c8` | 2026-11-21 |
+| [02.1] | Migrate SSH calls to `asyncio` with hardening flags and actionable errors | `6b9e9c8` | 2026-11-21 |
+| [02.2] | Add `ToolAnnotations` and `FastMCP` workflow instructions | `6b9e9c8` | 2026-11-21 |
+| [02.3] | Add `stack_logs`, `unit_restart`, and enriched `vitals` tools | `6b9e9c8` | 2026-11-21 |
+| [03.1] | Expand unit and integration tests for policy, MCP server, and remote dispatcher | `6b9e9c8` | 2026-11-21 |
+| [02.4] | Reject `restart_units` on `sensitive` hosts at load; align `hosts.example.yaml` and README | `6b9e9c8` | 2026-11-21 |
+| [02.5] | Add `containers_scope` to `list_hosts`; keep tail when truncating log output | `6b9e9c8` | 2026-11-21 |
+| [02.6] | Add optional `role` / `tags` metadata to `HostConfig` and `list_hosts` | `6b9e9c8` | 2026-11-21 |
+| [04.1] | Make `triage` Docker-optional and filter virtual filesystems in `vitals` | `6b9e9c8` | 2026-11-21 |
+| [04.2] | Add read-only `unit_status` tool and failed-timer / OOM checks in `triage` | `6b9e9c8` | 2026-11-21 |
+| [03.2] | Harden deploy scripts, update `README.md`, and configure `ruff` | `6b9e9c8` | 2026-11-21 |
+| [05.1] | Add read-only `pve_status` tool and `pve-status` dispatcher command | `6b9e9c8` | 2026-11-21 |
 
 ---
 
