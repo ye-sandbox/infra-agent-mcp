@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
+    check_docker_prune,
     check_pve_guest_action,
     check_stack_apply,
     check_unit_restart,
@@ -27,10 +28,10 @@ Infrastructure tools over restricted SSH. Recommended flow:
 2. host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
 3. unit_status / service_logs / stack_logs: inspect logs (output is secret-redacted and truncated).
 4. stack_plan: validate the compose config before any change.
-5. stack_apply / unit_restart: mutate only when needed.
+5. stack_apply / unit_restart / docker_prune: mutate only when needed.
 
 Tiers:
-- operational: stack_apply and unit_restart allowed on allowlisted stacks/units.
+- operational: stack_apply, unit_restart and docker_prune allowed on allowlisted stacks/units.
 - critical: same, but mutations require confirm=True (only after stack_plan / logs review).
 - sensitive: read-only; all mutations are refused.
 Errors list the valid options; correct the call instead of retrying unchanged.
@@ -237,13 +238,24 @@ async def stack_plan(host: str, stack: str) -> str:
 async def stack_apply(
     host: str,
     stack: str,
-    action: Literal["pull", "up", "restart"],
+    action: Literal["pull", "up", "restart", "pull-up"],
     confirm: bool = False,
 ) -> str:
-    """Apply a scoped Docker Compose action (pull, up, restart) according to host tier policy."""
+    """Apply a scoped Docker Compose action (pull, up, restart, pull-up) according to host tier policy.
+
+    pull-up validates the config, pulls, then recreates; it stops at the first failure.
+    """
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
     return await _run_remote(cfg, f"stack-apply {stack} {action}")
+
+
+@mcp.tool(annotations=_WRITE)
+async def docker_prune(host: str, confirm: bool = False) -> str:
+    """Remove dangling images and build cache only (never volumes, networks or containers)."""
+    cfg = _get_host(host)
+    check_docker_prune(cfg, confirm)
+    return await _run_remote(cfg, "docker-prune")
 
 
 @mcp.tool(annotations=_WRITE)

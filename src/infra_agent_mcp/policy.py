@@ -121,8 +121,10 @@ def validate_identifier(value: str, label: str = "identifier") -> str:
 def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) -> None:
     """Enforce per-tier mutation policy before dispatching stack-apply."""
     validate_identifier(stack, "stack")
-    if action not in ("pull", "up", "restart"):
-        raise PolicyError(f"Unsupported stack action: '{action}'")
+    if action not in ("pull", "up", "restart", "pull-up"):
+        raise PolicyError(
+            f"Unsupported stack action: '{action}' (use pull, up, restart or pull-up)."
+        )
     if host.tier == "sensitive":
         raise PolicyError(
             f"Host '{host.name}' is tier 'sensitive': stack mutations are disabled."
@@ -153,6 +155,18 @@ def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
     if host.tier == "critical" and not confirm:
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing service_logs."
+        )
+
+
+def check_docker_prune(host: HostConfig, confirm: bool) -> None:
+    """Enforce per-tier policy for pruning dangling images and build cache."""
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': docker prune is disabled."
+        )
+    if host.tier == "critical" and not confirm:
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing host_vitals."
         )
 
 

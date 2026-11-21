@@ -29,8 +29,9 @@
 | `host_network(host)` | `network-status` | All tiers | Read-only `ss -tulpn`, `ufw status`, `nft list ruleset` / `iptables -S` (capped at 200 lines), `fail2ban-client status`; each missing binary is skipped with a notice. |
 | `stack_logs(host, stack, lines)` | `stack-logs <stack> <lines>` | All tiers | `lines` clamped `1..500`; requires `stack in allowed_stacks`. |
 | `stack_plan(host, stack)` | `stack-plan <stack>` | All tiers | Runs `git status -sb`, `docker compose config --quiet`, `docker compose ps`. |
-| `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart")`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
+| `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart", "pull-up")`; `pull-up` = `config --quiet` → `pull` → `up -d` (aborts on first failure). Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 | `pve_guest_action(host, vmid, action, confirm)` | `pve-guest <vmid> <action>` | `operational` (`start` direct; `stop`/`reboot` need `confirm=True`) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("start", "stop", "reboot")`; `vmid` 100..999999999 in `allowed_vmids` AND remote `/etc/infra-agent-ctl/vmids.conf` (missing file denies). Blocked if `mode` == `readonly`. |
+| `docker_prune(host, confirm)` | `docker-prune` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Only `docker image prune -f` + `docker builder prune -f` (dangling images, build cache); no `-a`, volumes, or args. Blocked if `mode` == `readonly`. |
 | `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 
 ### 2. Cross-Boundary Security Invariants

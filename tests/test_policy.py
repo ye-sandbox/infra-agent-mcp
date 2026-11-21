@@ -3,6 +3,7 @@ import pytest
 from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
+    check_docker_prune,
     check_pve_guest_action,
     check_stack_apply,
     check_unit_restart,
@@ -186,3 +187,24 @@ def test_load_hosts_allowed_vmids(tmp_path) -> None:
         f.write_text(f"hosts:\n  a:\n    ssh_host: a\n    {body}\n")
         with pytest.raises(PolicyError, match=match):
             load_hosts(f)
+
+
+def test_pull_up_follows_stack_apply_policy() -> None:
+    op = HostConfig(name="w", ssh_host="w", tier="operational", allowed_stacks=("app",))
+    check_stack_apply(op, "app", "pull-up", confirm=False)
+    crit = HostConfig(name="c", ssh_host="c", tier="critical", allowed_stacks=("app",))
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_apply(crit, "app", "pull-up", confirm=False)
+    sens = HostConfig(name="v", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_apply(sens, "app", "pull-up", confirm=True)
+
+
+def test_docker_prune_tiers() -> None:
+    check_docker_prune(HostConfig(name="w", ssh_host="w", tier="operational"), confirm=False)
+    crit = HostConfig(name="c", ssh_host="c", tier="critical")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_docker_prune(crit, confirm=False)
+    check_docker_prune(crit, confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_docker_prune(HostConfig(name="v", ssh_host="v", tier="sensitive"), confirm=True)

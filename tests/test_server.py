@@ -154,6 +154,18 @@ def test_stack_apply_tiers(ssh) -> None:
         run(server.stack_apply("vault", "vw", "restart", confirm=True))
 
 
+def test_stack_apply_pull_up_and_docker_prune(ssh) -> None:
+    run(server.stack_apply("worker", "app", "pull-up"))
+    assert ssh["calls"][-1][-1] == "stack-apply app pull-up"
+    run(server.docker_prune("worker"))
+    assert ssh["calls"][-1][-1] == "docker-prune"
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.docker_prune("core"))
+    run(server.docker_prune("core", confirm=True))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.docker_prune("vault", confirm=True))
+
+
 def test_unit_restart(ssh) -> None:
     run(server.unit_restart("worker", "docker"))
     assert ssh["calls"][-1][-1] == "unit-restart docker"
@@ -171,7 +183,7 @@ def test_annotations_and_instructions() -> None:
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
-    for name in ("stack_apply", "unit_restart", "pve_guest_action"):
+    for name in ("stack_apply", "unit_restart", "pve_guest_action", "docker_prune"):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
     assert "list_hosts" in server.mcp.instructions

@@ -119,6 +119,34 @@ def test_stack_apply_and_readonly_mode(env) -> None:
     assert r.returncode == 0
 
 
+def test_stack_apply_pull_up_order(env) -> None:
+    r, log = call(env, "stack-apply app pull-up")
+    assert r.returncode == 0
+    order = [line for line in log.splitlines() if line.startswith("docker compose")]
+    assert order[:3] == ["docker compose config --quiet", "docker compose pull", "docker compose up -d"]
+
+
+def test_stack_apply_pull_up_stops_on_failed_pull(env) -> None:
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\necho "docker $*" >> "$FAKE_LOG"\n[[ "$2" == "pull" ]] && exit 1\nexit 0\n'
+    )
+    r, log = call(env, "stack-apply app pull-up")
+    assert r.returncode != 0 and "compose up" not in log
+
+
+def test_docker_prune_scope_and_readonly(env) -> None:
+    r, log = call(env, "docker-prune")
+    assert r.returncode == 0
+    assert "docker image prune -f" in log and "docker builder prune -f" in log
+    docker_lines = [line for line in log.splitlines() if line.startswith("docker ")]
+    assert docker_lines == ["docker image prune -f", "docker builder prune -f"]
+    r, _ = call(env, "docker-prune -a")
+    assert r.returncode != 0 and "usage" in r.stderr
+    (env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call(env, "docker-prune")
+    assert r.returncode != 0 and "readonly" in r.stderr
+
+
 def test_unit_restart(env) -> None:
     r, log = call(env, "unit-restart docker")
     assert r.returncode == 0 and "systemctl restart -- docker" in log

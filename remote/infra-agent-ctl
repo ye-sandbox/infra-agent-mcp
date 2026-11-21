@@ -222,9 +222,18 @@ case "$subcmd" in
         systemctl status --no-pager -n 5 -- "${args[1]}" || true
         ;;
 
+    docker-prune)
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: docker-prune"
+        require_writable
+        # INVARIANT: no -a, no volume/network/container prune and no caller-supplied flags;
+        # only dangling images and unused build cache are removed.
+        docker image prune -f
+        docker builder prune -f
+        ;;
+
     stack-apply)
         require_writable
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart>"
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
         cd "$stack_dir"
@@ -239,6 +248,14 @@ case "$subcmd" in
                 ;;
             restart)
                 docker compose restart
+                docker compose ps
+                ;;
+            pull-up)
+                # INVARIANT: set -e aborts on the first failure, so a failed config check
+                # or pull never reaches `up -d` and running containers stay untouched.
+                docker compose config --quiet
+                docker compose pull
+                docker compose up -d
                 docker compose ps
                 ;;
             *)

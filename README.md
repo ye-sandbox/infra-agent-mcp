@@ -68,7 +68,7 @@ monitoring=/opt/stacks/monitoring
 command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
 ```
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart` and `pve-guest`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart`, `docker-prune` and `pve-guest`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -101,7 +101,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 
 ### Tier Policy Matrix
 
-| Tier | Read & Triage Tools | `stack_apply` / `unit_restart` |
+| Tier | Read & Triage Tools | `stack_apply` / `unit_restart` / `docker_prune` |
 |---|---|---|
 | `operational` | Allowed | Allowed on allowlisted targets |
 | `critical` | Allowed | Allowed on allowlisted targets with `confirm=True` |
@@ -141,7 +141,8 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
-| `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"`, `confirm=False` | `stack-apply` |
+| `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"`, `confirm=False` | `stack-apply` |
+| `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 
