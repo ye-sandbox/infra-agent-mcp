@@ -1,0 +1,32 @@
+# Copy to hosts.yaml (gitignored) and adjust to your infrastructure.
+# Tiers:
+#   operational: read + scoped stack_apply (up, pull, restart) on allowed stacks
+#   critical:    read + stack_plan; stack_apply requires confirm=true
+#   sensitive:   read-only by default (optional explicitly listed restart_units)
+
+hosts:
+  app-worker:
+    ssh_host: app-worker
+    tier: operational
+    stacks_root: /opt/stacks
+    allowed_stacks:
+      - my-app
+    allowed_units:
+      - docker
+
+  core-infra:
+    ssh_host: core-infra
+    tier: critical
+    stacks_root: /opt/stacks
+    allowed_stacks:
+      - monitoring
+    allowed_units:
+      - docker
+      - ssh
+
+  backup-node:
+    ssh_host: backup-node
+    tier: sensitive
+    allowed_stacks: []
+    allowed_units:
+      - vector-agent

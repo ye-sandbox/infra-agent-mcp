@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# /usr/local/bin/infra-agent-ctl
+# Installed as root:root (0755) and enforced via SSH authorized_keys ForceCommand:
+#   command="/usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty <pubkey>
+set -euo pipefail
+
+AUDIT_TAG="infra-agent-ctl"
+STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
+
+log_audit() {
+    logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
+}
+
+fail() {
+    echo "DENIED: $*" >&2
+    exit 1
+}
+
+validate_ident() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        fail "invalid identifier: $val"
+    fi
+}
+
+validate_uint() {
+    local val="$1"
+    local max="$2"
+    if [[ ! "$val" =~ ^[0-9]+$ ]] || (( val < 1 || val > max )); then
+        fail "invalid integer (1..$max): $val"
+    fi
+}
+
+resolve_stack_dir() {
+    local stack="$1"
+    validate_ident "$stack"
+    [[ -f "$STACKS_CONFIG" ]] || fail "stacks config not found ($STACKS_CONFIG)"
+    local line
+    line=$(grep -E "^${stack}=" "$STACKS_CONFIG" | head -n 1 || true)
+    [[ -n "$line" ]] || fail "stack '$stack' not in allowlist"
+    local dir="${line#*=}"
+    [[ -d "$dir" ]] || fail "stack directory does not exist: $dir"
+    echo "$dir"
+}
+
+raw_cmd="${SSH_ORIGINAL_COMMAND:-}"
+[[ -n "$raw_cmd" ]] || fail "interactive shell disabled"
+
+read -r -a args <<< "$raw_cmd"
+subcmd="${args[0]:-}"
+log_audit "$raw_cmd"
+
+case "$subcmd" in
+    vitals)
+        uptime
+        free -h
+        df -h / /var/lib/docker 2>/dev/null || df -h /
+        ;;
+
+    triage)
+        echo "=== FAILED CONTAINERS ==="
+        docker ps -a \
+            --filter "status=restarting" \
+            --filter "status=exited" \
+            --filter "health=unhealthy" \
+            --format 'table {{.Names}}\t{{.Status}}\t{{.State}}'
+        echo "=== RUNNING CONTAINERS ==="
+        docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'
+        echo "=== FAILED SYSTEMD UNITS ==="
+        systemctl --failed --no-pager --plain || true
+        ;;
+
+    docker-logs)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: docker-logs <container> <lines>"
+        container="${args[1]}"
+        lines="${args[2]}"
+        validate_ident "$container"
+        validate_uint "$lines" 500
+        docker logs --tail "$lines" --timestamps "$container" 2>&1
+        ;;
+
+    journal)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: journal <unit> <lines>"
+        unit="${args[1]}"
+        lines="${args[2]}"
+        validate_ident "$unit"
+        validate_uint "$lines" 500
+        journalctl -u "$unit" -n "$lines" --no-pager
+        ;;
+
+    stack-plan)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-plan <stack>"
+        stack_dir=$(resolve_stack_dir "${args[1]}")
+        cd "$stack_dir"
+        git status -sb 2>/dev/null || true
+        docker compose config --quiet && echo "compose config: OK"
+        docker compose ps
+        ;;
+
+    stack-apply)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart>"
+        stack_dir=$(resolve_stack_dir "${args[1]}")
+        action="${args[2]}"
+        cd "$stack_dir"
+        case "$action" in
+            pull)
+                docker compose pull
+                ;;
+            up)
+                docker compose config --quiet
+                docker compose up -d
+                docker compose ps
+                ;;
+            restart)
+                docker compose restart
+                docker compose ps
+                ;;
+            *)
+                fail "unsupported stack-apply action: $action"
+                ;;
+        esac
+        ;;
+
+    *)
+        fail "unknown command: $subcmd"
+        ;;
+esac

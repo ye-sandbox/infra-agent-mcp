@@ -1,0 +1,6 @@
+# Example /etc/sudoers.d/ai-agent (install with: visudo -cf sudoers-ai-agent)
+# Only needed if ai-agent is NOT in the docker group and uses sudo for scoped actions,
+# OR if stack-apply needs elevated permissions on compose directories.
+# Adjust paths and remove stack-apply lines on sensitive/read-only hosts.
+
+ai-agent ALL=(root) NOPASSWD: /usr/local/bin/infra-agent-ctl *
