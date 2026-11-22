@@ -147,6 +147,7 @@ async def list_hosts() -> list[dict[str, object]]:
             "allowed_containers": list(h.allowed_containers),
             "containers_scope": "allowlist" if h.allowed_containers else "any",
             "restart_units": list(h.restart_units),
+            "allowed_vmids": list(h.allowed_vmids),
             "role": h.role,
             "tags": list(h.tags),
         }

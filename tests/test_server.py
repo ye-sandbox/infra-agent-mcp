@@ -208,6 +208,12 @@ def test_list_hosts_exposes_role_and_tags(ssh) -> None:
     assert worker["role"] == "app" and worker["tags"] == ["docker"]
 
 
+def test_list_hosts_exposes_allowed_vmids(ssh) -> None:
+    hosts = {h["name"]: h for h in run(server.list_hosts())}
+    assert hosts["worker"]["allowed_vmids"] == [101]
+    assert hosts["core"]["allowed_vmids"] == []
+
+
 def test_unit_status_policy(ssh) -> None:
     run(server.unit_status("worker", "docker"))
     assert ssh["calls"][-1][-1] == "unit-status docker"
