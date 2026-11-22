@@ -76,7 +76,6 @@ build_setup_script() {
     cat <<'REMOTE_EOF'
 SUDOERS_EOF
 id ai-agent >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ai-agent
-if getent group docker >/dev/null; then usermod -aG docker ai-agent; fi
 # INVARIANT: validate before activating; a broken sudoers file locks out sudo.
 chmod 0440 /etc/sudoers.d/.ai-agent.new
 if ! visudo -cf /etc/sudoers.d/.ai-agent.new >/dev/null; then
@@ -94,6 +93,8 @@ chmod 0600 "$home/.ssh/authorized_keys"
 if [[ "$READONLY" == 1 ]]; then
     mkdir -p /etc/infra-agent-ctl
     echo readonly > /etc/infra-agent-ctl/mode
+else
+    rm -f /etc/infra-agent-ctl/mode
 fi
 REMOTE_EOF
 }

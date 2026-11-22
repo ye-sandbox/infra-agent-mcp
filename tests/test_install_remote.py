@@ -47,6 +47,9 @@ def test_setup_user_payload(env) -> None:
     assert "visudo -cf" in log
     assert "no-port-forwarding" in log and "AAAAC3NzaC1lZDI1NTE5AAAAItestkey" in log
     assert "READONLY=0" in log
+    assert "rm -f /etc/infra-agent-ctl/mode" in log
+    assert "usermod" not in log
+    assert "group docker" not in log
 
 
 def test_readonly_flag(env) -> None:
