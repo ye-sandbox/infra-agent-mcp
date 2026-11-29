@@ -7,7 +7,14 @@
 
 ## Active Task
 
-*(none — promote next task)*
+### [07.2] Add batch remote dispatcher deployment script
+
+Add a batch deployment script under `deploy/` (e.g., `deploy/update-all.sh`) that iterates over administrative SSH targets and invokes `deploy/install-remote.sh` to update `/usr/local/bin/infra-agent-ctl` across all managed hosts in one command.
+
+- [ ] Design input/target specification (e.g., CLI args or gitignored deploy manifest, keeping `admin@host` / private details out of tracked files) with fail-closed validation.
+- [ ] Implement `deploy/update-all.sh` (`set -euo pipefail`) with `--dry-run` support, per-host status reporting, and non-zero exit if any host update fails.
+- [ ] Add automated tests (mocking SSH / `install-remote.sh` via `PATH`) and validate shell syntax with `bash -n`.
+- [ ] Document batch deployment usage in `README.md`.
 
 ---
 
