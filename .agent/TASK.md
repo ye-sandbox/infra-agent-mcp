@@ -7,14 +7,7 @@
 
 ## Active Task
 
-### [07.2] Add batch remote dispatcher deployment script
-
-Add a batch deployment script under `deploy/` (e.g., `deploy/update-all.sh`) that iterates over administrative SSH targets and invokes `deploy/install-remote.sh` to update `/usr/local/bin/infra-agent-ctl` across all managed hosts in one command.
-
-- [ ] Design input/target specification (e.g., CLI args or gitignored deploy manifest, keeping `admin@host` / private details out of tracked files) with fail-closed validation.
-- [ ] Implement `deploy/update-all.sh` (`set -euo pipefail`) with `--dry-run` support, per-host status reporting, and non-zero exit if any host update fails.
-- [ ] Add automated tests (mocking SSH / `install-remote.sh` via `PATH`) and validate shell syntax with `bash -n`.
-- [ ] Document batch deployment usage in `README.md`.
+*(none — backlog empty)*
 
 ---
 
@@ -22,6 +15,7 @@ Add a batch deployment script under `deploy/` (e.g., `deploy/update-all.sh`) tha
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [07.2] | Add batch remote dispatcher deployment script | `bac4985` | 2026-11-29 |
 | [08.1] | Reduce token footprint in `service_triage` and `host_network` | `c2d3e83` | 2026-11-21 |
 | [01.1] | Harden remote dispatcher triage, stack lookup, identifier validation, and readonly mode | `6b9e9c8` | 2026-11-21 |
 | [01.2] | Harden local identifier validation, secret redaction, and HostConfig fields | `6b9e9c8` | 2026-11-21 |
