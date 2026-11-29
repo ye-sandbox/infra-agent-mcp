@@ -82,6 +82,13 @@ command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwa
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
 ```
 
+4. Optional — batch-update `/usr/local/bin/infra-agent-ctl` across multiple hosts using [`deploy/update-all.sh`](deploy/update-all.sh) (keep target files such as `deploy/targets.conf` gitignored):
+
+```bash
+deploy/update-all.sh --dry-run admin@host1 admin@host2
+deploy/update-all.sh --targets deploy/targets.conf
+```
+
 ## Configuration
 
 ### Environment Variables
@@ -176,7 +183,7 @@ infra-agent-mcp/
 uv sync --extra dev
 uv run pytest
 uv run ruff check src tests
-bash -n remote/infra-agent-ctl deploy/install-remote.sh
+bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh
 git diff --check
 ```
 
