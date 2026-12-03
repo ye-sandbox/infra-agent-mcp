@@ -7,6 +7,7 @@ from infra_agent_mcp.policy import (
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
+    check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
     check_unit_restart,
@@ -436,3 +437,18 @@ def test_check_stack_bootstrap_policy() -> None:
     ):
         with pytest.raises(PolicyError, match="secrets"):
             check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml=leaked)
+
+
+def test_check_self_update_policy() -> None:
+    op = HostConfig(name="w", ssh_host="w", tier="operational")
+    crit = HostConfig(name="c", ssh_host="c", tier="critical")
+    sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_self_update(op, confirm=False)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_self_update(crit, confirm=False)
+    check_self_update(op, confirm=True)
+    check_self_update(crit, confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_self_update(sens, confirm=True)

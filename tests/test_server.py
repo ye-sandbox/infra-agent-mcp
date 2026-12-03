@@ -237,7 +237,7 @@ def test_annotations_and_instructions() -> None:
         assert tools[name].annotations.readOnlyHint is True
     for name in (
         "stack_apply", "unit_restart", "pve_guest_action",
-        "pve_snapshot_action", "pve_notes_set", "docker_prune",
+        "pve_snapshot_action", "pve_notes_set", "docker_prune", "self_update",
     ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
@@ -448,3 +448,18 @@ def test_stack_updates_offline_registry_and_policy(ssh, monkeypatch, tmp_path) -
     with pytest.raises(PolicyError, match="Invalid stack"):
         run(server.stack_updates("bad"))
     assert len(ssh["calls"]) == before
+
+
+def test_self_update(ssh) -> None:
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.self_update("worker"))
+    run(server.self_update("worker", confirm=True))
+    assert ssh["calls"][-1][-1] == "self-update"
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.self_update("core"))
+    run(server.self_update("core", confirm=True))
+    assert ssh["calls"][-1][-1] == "self-update"
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.self_update("vault", confirm=True))

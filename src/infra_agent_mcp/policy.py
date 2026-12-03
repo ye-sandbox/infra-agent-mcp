@@ -383,6 +383,20 @@ def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) 
         )
 
 
+def check_self_update(host: HostConfig, confirm: bool) -> None:
+    """Enforce per-tier policy and confirmation for updating remote infra-agent-ctl."""
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': self-update is disabled."
+        )
+    # INVARIANT: replacing the ForceCommand dispatcher binary is a control-plane mutation;
+    # require explicit confirm=True on every writable tier.
+    if not confirm:
+        raise PolicyError(
+            f"self_update on tier '{host.tier}' host '{host.name}' requires confirm=True."
+        )
+
+
 def redact_secrets(text: str) -> str:
     """Mask credentials while keeping key names so agents retain debugging context."""
     text = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)

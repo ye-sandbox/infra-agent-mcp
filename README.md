@@ -170,6 +170,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
+| `self_update` | Destructive | `host`, `confirm=False` | `self-update` (downloads `remote/infra-agent-ctl` from pinned GitHub raw URL, validates `bash -n`, atomically replaces; requires `confirm=True`) |
 
 ### VM Profiles & Operational Skills
 

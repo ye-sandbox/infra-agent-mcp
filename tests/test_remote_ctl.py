@@ -904,3 +904,65 @@ def test_stack_updates_registry_and_errors(env, tmp_path) -> None:
 
     r_bad_mode, _ = _call_bootstrap(env, "stack-updates invalid synced")
     assert r_bad_mode.returncode != 0 and "unsupported stack-updates mode" in r_bad_mode.stderr
+
+
+def test_self_update_guards_and_atomic_replace(env, tmp_path) -> None:
+    payload_file = tmp_path / "remote_ctl_payload.sh"
+    (env["bin"] / "curl").write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "curl $*" >> "$FAKE_LOG"\n'
+        'if [[ "${FAKE_CURL_FAIL:-}" == "1" ]]; then echo "curl: (22) 404" >&2; exit 22; fi\n'
+        'out=""\n'
+        'while [[ $# -gt 0 ]]; do\n'
+        '    case "$1" in\n'
+        '        -o) out="$2"; shift 2 ;;\n'
+        '        *) shift ;;\n'
+        '    esac\n'
+        'done\n'
+        f'cp "{payload_file}" "$out"\n'
+    )
+    (env["bin"] / "curl").chmod(0o755)
+    original = env["script"].read_text()
+
+    # Rejects extra arguments.
+    r_args, _ = call(env, "self-update https://evil.example/ctl")
+    assert r_args.returncode != 0 and "usage: self-update" in r_args.stderr
+
+    # Blocked in readonly mode.
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = call(env, "self-update")
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+    (env["conf"] / "mode").unlink()
+
+    # Download failure leaves current script untouched.
+    r_dl, _ = _call_bootstrap(env, "self-update", extra_env={"FAKE_CURL_FAIL": "1"})
+    assert r_dl.returncode != 0
+    assert env["script"].read_text() == original
+
+    # Non-bash payload (e.g. HTML error page) is rejected before replacing.
+    payload_file.write_text("<html>not found</html>\n")
+    r_shebang, _ = call(env, "self-update")
+    assert r_shebang.returncode != 0 and "shebang" in r_shebang.stderr
+    assert env["script"].read_text() == original
+
+    # Invalid bash syntax is rejected before replacing.
+    payload_file.write_text("#!/usr/bin/env bash\nif then fi\n")
+    r_syntax, _ = call(env, "self-update")
+    assert r_syntax.returncode != 0 and "syntax check" in r_syntax.stderr
+    assert env["script"].read_text() == original
+
+    # Identical content is a clean no-op.
+    payload_file.write_text(original)
+    r_same, log_same = call(env, "self-update")
+    assert r_same.returncode == 0, r_same.stderr
+    assert "already up to date" in r_same.stdout
+    expected_url = "https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
+    assert expected_url in log_same
+
+    # Valid new version atomically replaces script.
+    updated = original + "\n# updated-marker\n"
+    payload_file.write_text(updated)
+    r_upd, _ = call(env, "self-update")
+    assert r_upd.returncode == 0, r_upd.stderr
+    assert "updated infra-agent-ctl" in r_upd.stdout
+    assert env["script"].read_text() == updated

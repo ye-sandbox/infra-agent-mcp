@@ -18,6 +18,7 @@ from infra_agent_mcp.policy import (
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
+    check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
     check_unit_restart,
@@ -424,6 +425,14 @@ async def pve_notes_set(
     cfg = _get_host(host)
     check_pve_notes_set(cfg, vmid, notes, confirm)
     return await _run_remote(cfg, f"pve-notes-set {vmid}", stdin_data=notes)
+
+
+@mcp.tool(annotations=_WRITE)
+async def self_update(host: str, confirm: bool = False) -> str:
+    """Update remote infra-agent-ctl from the pinned GitHub raw URL (requires confirm=True)."""
+    cfg = _get_host(host)
+    check_self_update(cfg, confirm)
+    return await _run_remote(cfg, "self-update")
 
 
 def main() -> None:

@@ -15,6 +15,8 @@ GIT_DEPLOY_KEY="/etc/infra-agent-ctl/git_deploy_key"
 PVE_NOTES_MAX_BYTES=16384
 # INVARIANT: byte cap must stay identical to _COMPOSE_YAML_MAX_BYTES in policy.py.
 COMPOSE_YAML_MAX_BYTES=65536
+# INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
+SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
 log_audit() {
     logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
@@ -639,6 +641,47 @@ case "$subcmd" in
         printf '%s=%s\n' "$stack" "$stack_dir" >> "$STACKS_CONFIG"
         bootstrap_committed=1
         echo "bootstrapped stack '${stack}' at '${stack_dir}' (source: ${source})"
+        ;;
+
+    self-update)
+        require_writable
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: self-update"
+        self_path="${BASH_SOURCE[0]}"
+        tmp_ctl=""
+        cleanup_self_update() {
+            [[ -n "$tmp_ctl" ]] && rm -f "$tmp_ctl"
+            rm -f "${self_path}.new"
+        }
+        trap cleanup_self_update EXIT
+        tmp_ctl=$(mktemp)
+
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 "$SELF_UPDATE_URL" -o "$tmp_ctl"
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO "$tmp_ctl" --https-only --timeout=30 "$SELF_UPDATE_URL"
+        else
+            fail "neither curl nor wget is installed on this host"
+        fi
+
+        [[ -s "$tmp_ctl" ]] || fail "downloaded infra-agent-ctl is empty"
+        first_line=$(head -n1 "$tmp_ctl")
+        [[ "$first_line" == "#!/usr/bin/env bash" ]] || fail "downloaded file does not start with expected bash shebang"
+        bash -n "$tmp_ctl" || fail "downloaded infra-agent-ctl failed bash syntax check"
+
+        new_sha=$(sha256sum "$tmp_ctl" | awk '{print $1}')
+        if cmp -s "$tmp_ctl" "$self_path"; then
+            echo "infra-agent-ctl is already up to date (sha256: ${new_sha})"
+            exit 0
+        fi
+
+        old_sha=$(sha256sum "$self_path" | awk '{print $1}')
+        if [[ "$(id -u)" -eq 0 ]]; then
+            install -m 0755 -o root -g root "$tmp_ctl" "${self_path}.new"
+        else
+            install -m 0755 "$tmp_ctl" "${self_path}.new"
+        fi
+        mv -f "${self_path}.new" "$self_path"
+        echo "updated infra-agent-ctl (${old_sha:0:12} -> ${new_sha:0:12})"
         ;;
 
     *)

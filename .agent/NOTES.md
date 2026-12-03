@@ -39,6 +39,7 @@
 | `pve_notes_set(host, vmid, notes, confirm)` | `pve-notes-set <vmid>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Markdown piped over SSH `stdin` (capped at `16384` UTF-8 bytes on both sides; NUL bytes rejected); fails closed if `redact_secrets(notes) != notes`; `vmid` in `allowed_vmids` AND remote `vmids.conf`. Blocked if `mode` == `readonly`. |
 | `docker_prune(host, confirm)` | `docker-prune` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Only `docker image prune -f` + `docker builder prune -f` (dangling images, build cache); no `-a`, volumes, or args. Blocked if `mode` == `readonly`. |
 | `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
+| `self_update(host, confirm)` | `self-update` | `operational` & `critical` (`confirm=True`) / `sensitive` (denied) | Downloads `remote/infra-agent-ctl` only from pinned GitHub raw `https://` URL, validates shebang + `bash -n`, skips if `cmp -s` identical, atomically replaces via `install` + `mv`. Blocked if `mode` == `readonly`. |
 
 ### 2. Cross-Boundary Security Invariants
 
