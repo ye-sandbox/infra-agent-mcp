@@ -7,10 +7,10 @@
 
 ## Active Task
 
-### `[10.3]` Update `deploy/install-remote.sh`, docs, and contracts for managed stack roots and `stack_bootstrap`
+### `[10.4]` Create `.agent/skills/project-deploy/SKILL.md` (and register in `AGENTS.md` / READMEs) for lightweight agents to safely deploy and verify new projects onto target VMs using `infra-agent-mcp`
 
-- [ ] Update `deploy/install-remote.sh` with `--roots`, `--repos`, and `--deploy-key` flags (and unit tests in `tests/test_install_remote.py`).
-- [ ] Synchronize `hosts.example.yaml`, `README.md`, `README.pt-br.md`, `.agent/NOTES.md`, and `docs/adr/decisions.md` for `allowed_stack_roots`, `allowed_repo_prefixes`, `roots.conf`, `repos.conf`, and `stack_bootstrap`.
+- [ ] Author `.agent/skills/project-deploy/SKILL.md` covering preflight (`list_hosts`, `host_vitals`, `service_triage`), `stack_bootstrap` (`git` / `compose`), `stack_plan` / `stack_apply` (`deploy`, `up-build`), verification (`stack_logs`, `service_triage`), and rollback/cleanup rules.
+- [ ] Register `project-deploy` in `AGENTS.md`, `README.md`, and `README.pt-br.md`.
 - [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh`, `git diff --check`) and create an atomic Conventional Commit.
 
 ---
@@ -19,6 +19,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [10.3] | Update `deploy/install-remote.sh`, docs, and contracts for managed stack roots and `stack_bootstrap` | `9294a45` | 2026-12-03 |
 | [10.2] | Add named stack roots and `stack_bootstrap` (`git` + `compose`) | `c7f080a` | 2026-12-02 |
 | [10.1] | Extend `stack_apply` with `build`, `up-build`, `deploy`, and guarded `down` | `af2bd98` | 2026-12-02 |
 | [09.3] | Add local VM profile template and operational skills (`vm-onboarding`, `vm-safe-ops`) | `ba98fc2` | 2026-12-02 |
@@ -49,7 +50,7 @@
 
 ## Backlog (Upcoming, in priority order)
 
-- `[10.4]` Create `.agent/skills/project-deploy/SKILL.md` (and register in `AGENTS.md` / READMEs) for lightweight agents to safely deploy and verify new projects onto target VMs using `infra-agent-mcp`
+*(empty)*
 
 ---
 
