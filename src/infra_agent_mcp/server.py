@@ -48,6 +48,8 @@ _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHin
 
 _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
 _SSH_TIMEOUT_S = 60
+_SSH_BUILD_TIMEOUT_S = 180
+_BUILD_STACK_ACTIONS = ("build", "up-build", "deploy")
 
 
 def _max_output_chars() -> int:
@@ -84,7 +86,9 @@ async def _run_remote(
     remote_cmd: str,
     keep_tail: bool = False,
     stdin_data: str | None = None,
+    timeout_s: float | None = None,
 ) -> str:
+    effective_timeout = _SSH_TIMEOUT_S if timeout_s is None else timeout_s
     cmd = [
         "ssh",
         "-T",
@@ -119,12 +123,12 @@ async def _run_remote(
             if stdin_data is not None
             else proc.communicate()
         )
-        out_b, err_b = await asyncio.wait_for(comm, timeout=_SSH_TIMEOUT_S)
+        out_b, err_b = await asyncio.wait_for(comm, timeout=effective_timeout)
     except TimeoutError as exc:
         proc.kill()
         await proc.wait()
         raise RuntimeError(
-            f"Timed out after {_SSH_TIMEOUT_S}s running '{remote_cmd}' on '{host.name}'. "
+            f"Timed out after {effective_timeout}s running '{remote_cmd}' on '{host.name}'. "
             "Check host reachability (host_vitals) or retry with fewer lines."
         ) from exc
     stdout = out_b.decode("utf-8", errors="replace")
@@ -279,16 +283,21 @@ async def stack_plan(host: str, stack: str) -> str:
 async def stack_apply(
     host: str,
     stack: str,
-    action: Literal["pull", "up", "restart", "pull-up"],
+    action: Literal["pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down"],
     confirm: bool = False,
 ) -> str:
-    """Apply a scoped Docker Compose action (pull, up, restart, pull-up) according to host tier policy.
+    """Apply a scoped Docker Compose action according to host tier policy.
 
-    pull-up validates the config, pulls, then recreates; it stops at the first failure.
+    Actions:
+    - pull / up / restart / pull-up: standard lifecycle (pull-up = config --quiet -> pull -> up -d).
+    - build / up-build: build images locally (up-build = config --quiet -> up -d --build -> ps).
+    - deploy: git pull --ff-only -> config --quiet -> up -d --build -> ps (180s timeout).
+    - down: docker compose down without removing volumes; always requires confirm=True.
     """
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
-    return await _run_remote(cfg, f"stack-apply {stack} {action}")
+    timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
+    return await _run_remote(cfg, f"stack-apply {stack} {action}", timeout_s=timeout_s)
 
 
 @mcp.tool(annotations=_WRITE)

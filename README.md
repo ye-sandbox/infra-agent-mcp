@@ -158,7 +158,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
-| `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"`, `confirm=False` | `stack-apply` |
+| `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` timeout for build/deploy; `down` never drops volumes and always requires `confirm=True`) |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |

@@ -8,6 +8,7 @@ AUDIT_TAG="infra-agent-ctl"
 STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
 MODE_FILE="/etc/infra-agent-ctl/mode"
 VMIDS_CONFIG="/etc/infra-agent-ctl/vmids.conf"
+GIT_DEPLOY_KEY="/etc/infra-agent-ctl/git_deploy_key"
 # INVARIANT: byte cap must stay identical to _PVE_NOTES_MAX_BYTES in policy.py.
 PVE_NOTES_MAX_BYTES=16384
 
@@ -351,7 +352,7 @@ case "$subcmd" in
 
     stack-apply)
         require_writable
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up>"
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
         cd "$stack_dir"
@@ -375,6 +376,35 @@ case "$subcmd" in
                 docker compose pull
                 docker compose up -d
                 docker compose ps
+                ;;
+            build)
+                # INVARIANT: validate compose config before building images.
+                docker compose config --quiet
+                docker compose build
+                ;;
+            up-build)
+                # INVARIANT: set -e aborts on failed config check before building/recreating.
+                docker compose config --quiet
+                docker compose up -d --build
+                docker compose ps
+                ;;
+            deploy)
+                # INVARIANT: --ff-only refuses divergent history/merge commits on target hosts;
+                # GIT_SSH_COMMAND forces non-interactive BatchMode=yes and pins the optional deploy key.
+                if [[ -f "$GIT_DEPLOY_KEY" ]]; then
+                    printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
+                    GIT_SSH_COMMAND="$git_ssh_cmd" git pull --ff-only
+                else
+                    GIT_SSH_COMMAND="ssh -o BatchMode=yes" git pull --ff-only
+                fi
+                docker compose config --quiet
+                docker compose up -d --build
+                docker compose ps
+                ;;
+            down)
+                # INVARIANT: never pass -v, --volumes, or --rmi to `docker compose down` so
+                # named/anonymous data volumes and images cannot be wiped by this action.
+                docker compose down
                 ;;
             *)
                 fail "unsupported stack-apply action: $action"

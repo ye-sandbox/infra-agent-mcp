@@ -146,12 +146,16 @@ def validate_snapshot_name(name: str) -> str:
     return name
 
 
+_STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down")
+
+
 def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) -> None:
     """Enforce per-tier mutation policy before dispatching stack-apply."""
     validate_identifier(stack, "stack")
-    if action not in ("pull", "up", "restart", "pull-up"):
+    if action not in _STACK_APPLY_ACTIONS:
         raise PolicyError(
-            f"Unsupported stack action: '{action}' (use pull, up, restart or pull-up)."
+            f"Unsupported stack action: '{action}' "
+            "(use pull, up, restart, pull-up, build, up-build, deploy or down)."
         )
     if host.tier == "sensitive":
         raise PolicyError(
@@ -162,7 +166,14 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
-    if host.tier == "critical" and not confirm:
+    # INVARIANT: `down` tears down running containers and networks (though never volumes),
+    # so it requires confirm=True on every non-sensitive tier, including operational.
+    if (host.tier == "critical" or action == "down") and not confirm:
+        if action == "down":
+            raise PolicyError(
+                f"Stack action 'down' on tier '{host.tier}' host '{host.name}' requires "
+                "confirm=True after running stack_plan."
+            )
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
         )

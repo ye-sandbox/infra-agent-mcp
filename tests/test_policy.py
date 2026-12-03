@@ -203,6 +203,35 @@ def test_pull_up_follows_stack_apply_policy() -> None:
         check_stack_apply(sens, "app", "pull-up", confirm=True)
 
 
+def test_stack_apply_build_up_build_deploy_and_down_policy() -> None:
+    op = HostConfig(name="w", ssh_host="w", tier="operational", allowed_stacks=("app",))
+    crit = HostConfig(name="c", ssh_host="c", tier="critical", allowed_stacks=("app",))
+    sens = HostConfig(name="v", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
+
+    for action in ("build", "up-build", "deploy"):
+        check_stack_apply(op, "app", action, confirm=False)
+        with pytest.raises(PolicyError, match="confirm=True"):
+            check_stack_apply(crit, "app", action, confirm=False)
+        check_stack_apply(crit, "app", action, confirm=True)
+        with pytest.raises(PolicyError, match="sensitive"):
+            check_stack_apply(sens, "app", action, confirm=True)
+
+    # down always requires confirm=True on every non-sensitive tier.
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_apply(op, "app", "down", confirm=False)
+    check_stack_apply(op, "app", "down", confirm=True)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_apply(crit, "app", "down", confirm=False)
+    check_stack_apply(crit, "app", "down", confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_apply(sens, "app", "down", confirm=True)
+
+    with pytest.raises(PolicyError, match="allowed_stacks"):
+        check_stack_apply(op, "other", "deploy", confirm=True)
+    with pytest.raises(PolicyError, match="Unsupported"):
+        check_stack_apply(op, "app", "nuke", confirm=True)
+
+
 def test_docker_prune_tiers() -> None:
     check_docker_prune(HostConfig(name="w", ssh_host="w", tier="operational"), confirm=False)
     crit = HostConfig(name="c", ssh_host="c", tier="critical")

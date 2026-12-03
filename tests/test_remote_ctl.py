@@ -172,6 +172,97 @@ def test_stack_apply_unsupported_action(env) -> None:
     assert r.returncode != 0 and "unsupported" in r.stderr
 
 
+def test_stack_apply_build_and_up_build(env) -> None:
+    r_build, log_build = call(env, "stack-apply app build")
+    assert r_build.returncode == 0
+    cmds = [line for line in log_build.splitlines() if line.startswith("docker compose")]
+    assert cmds == ["docker compose config --quiet", "docker compose build"]
+
+    env["log"].write_text("")
+    r_up, log_up = call(env, "stack-apply app up-build")
+    assert r_up.returncode == 0
+    cmds_up = [line for line in log_up.splitlines() if line.startswith("docker compose")]
+    assert cmds_up == [
+        "docker compose config --quiet",
+        "docker compose up -d --build",
+        "docker compose ps",
+    ]
+
+    # Failed config check must abort before building/recreating.
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\necho "docker $*" >> "$FAKE_LOG"\n[[ "$2" == "config" ]] && exit 1\nexit 0\n'
+    )
+    env["log"].write_text("")
+    r_fail, log_fail = call(env, "stack-apply app up-build")
+    assert r_fail.returncode != 0 and "up -d --build" not in log_fail
+
+
+def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
+    fake_git = env["bin"] / "git"
+    fake_git.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "git $*|SSH=${GIT_SSH_COMMAND:-}" >> "$FAKE_LOG"\n'
+        'exit "${FAKE_GIT_RC:-0}"\n'
+    )
+    fake_git.chmod(0o755)
+
+    # Without deploy key: BatchMode=yes only, no -i key path.
+    r_no_key, log_no_key = call(env, "stack-apply app deploy")
+    assert r_no_key.returncode == 0
+    lines = [
+        line for line in log_no_key.splitlines() if line.startswith(("git ", "docker compose"))
+    ]
+    assert lines[0] == "git pull --ff-only|SSH=ssh -o BatchMode=yes"
+    assert lines[1:] == [
+        "docker compose config --quiet",
+        "docker compose up -d --build",
+        "docker compose ps",
+    ]
+
+    # With deploy key: GIT_SSH_COMMAND pins the key and BatchMode=yes.
+    key_file = env["conf"] / "git_deploy_key"
+    key_file.write_text("PRIVATE\n")
+    env["log"].write_text("")
+    r_key, log_key = call(env, "stack-apply app deploy")
+    assert r_key.returncode == 0
+    git_line = next(line for line in log_key.splitlines() if line.startswith("git "))
+    assert "git pull --ff-only|SSH=" in git_line
+    assert f"-i {key_file}" in git_line
+    assert "IdentitiesOnly=yes" in git_line
+    assert "BatchMode=yes" in git_line
+
+    # Failed git pull --ff-only must abort before touching compose.
+    env["log"].write_text("")
+    r_fail = subprocess.run(
+        [BASH, str(env["script"])],
+        env={
+            "PATH": f"{env['bin']}:/usr/bin:/bin",
+            "FAKE_LOG": str(env["log"]),
+            "USER": "tester",
+            "SSH_ORIGINAL_COMMAND": "stack-apply app deploy",
+            "FAKE_GIT_RC": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_fail.returncode != 0
+    assert "docker compose" not in env["log"].read_text()
+
+
+def test_stack_apply_down_no_volumes_and_readonly(env) -> None:
+    r, log = call(env, "stack-apply app down")
+    assert r.returncode == 0
+    docker_lines = [line for line in log.splitlines() if line.startswith("docker ")]
+    assert docker_lines == ["docker compose down"]
+    assert "-v" not in log and "--volumes" not in log and "--rmi" not in log
+
+    (env["conf"] / "mode").write_text("readonly\n")
+    for action in ("build", "up-build", "deploy", "down"):
+        r_ro, _ = call(env, f"stack-apply app {action}")
+        assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+
+
 
 def test_vitals_filters_virtual_filesystems(env) -> None:
     _, log = call(env, "vitals")

@@ -171,6 +171,48 @@ def test_stack_apply_pull_up_and_docker_prune(ssh) -> None:
         run(server.docker_prune("vault", confirm=True))
 
 
+def test_stack_apply_new_actions_down_gate_and_timeouts(ssh, monkeypatch) -> None:
+    timeouts: list[float | None] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(aw, *args, **kwargs):
+        timeouts.append(args[0] if args else kwargs.get("timeout"))
+        return await orig_wait_for(aw, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+
+    for action in ("build", "up-build", "deploy"):
+        run(server.stack_apply("worker", "app", action))
+        assert ssh["calls"][-1][-1] == f"stack-apply app {action}"
+        assert timeouts[-1] == 180
+
+    run(server.stack_apply("worker", "app", "up"))
+    assert timeouts[-1] == 60
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.stack_apply("worker", "app", "down"))
+    run(server.stack_apply("worker", "app", "down", confirm=True))
+    assert ssh["calls"][-1][-1] == "stack-apply app down"
+    assert timeouts[-1] == 60
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.stack_apply("core", "mon", "deploy"))
+    run(server.stack_apply("core", "mon", "deploy", confirm=True))
+    assert ssh["calls"][-1][-1] == "stack-apply mon deploy"
+    assert timeouts[-1] == 180
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.stack_apply("vault", "vw", "down", confirm=True))
+
+
+def test_run_remote_explicit_timeout_override(ssh) -> None:
+    ssh["proc"] = FakeProc(hang=True)
+    cfg = server._get_host("worker")
+    with pytest.raises(RuntimeError, match="Timed out after 0.05s"):
+        run(server._run_remote(cfg, "stack-apply app deploy", timeout_s=0.05))
+    assert ssh["proc"].killed
+
+
 def test_unit_restart(ssh) -> None:
     run(server.unit_restart("worker", "docker"))
     assert ssh["calls"][-1][-1] == "unit-restart docker"
