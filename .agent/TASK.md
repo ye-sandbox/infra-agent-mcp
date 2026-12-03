@@ -7,7 +7,14 @@
 
 ## Active Task
 
-*(none — backlog empty)*
+### `[09.2]` Add Proxmox VM notes sync (`pve_notes_get` and `pve_notes_set`)
+
+- [ ] Add `pve-notes-get <vmid>` (read-only, extracting only the `description:` line from `qm/pct config`) and `pve-notes-set <vmid>` (writable + `require_vmid_allowed`, reading UTF-8 Markdown from `stdin` capped at 16384 bytes) in `remote/infra-agent-ctl`.
+- [ ] Add `check_pve_notes_set` in `src/infra_agent_mcp/policy.py` (refuse `sensitive`, require `vmid in allowed_vmids`, require `confirm=True` on `critical`, enforce 16384-byte UTF-8 cap, and fail closed if `redact_secrets(notes) != notes`).
+- [ ] Extend `_run_remote` in `src/infra_agent_mcp/server.py` with optional `stdin_data: str | None = None`, and expose `pve_notes_get` (`_READ`, decoding `%0A`/URL-encoded description via `urllib.parse.unquote` before `redact_secrets()`) and `pve_notes_set` (`_WRITE`).
+- [ ] Add unit and mocked integration tests in `tests/test_policy.py`, `tests/test_server.py`, and `tests/test_remote_ctl.py`.
+- [ ] Update `.agent/NOTES.md`, `docs/adr/decisions.md`, `README.md`, and `README.pt-br.md` for the new VM notes contract.
+- [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh`, `git diff --check`) and create an atomic Conventional Commit.
 
 ---
 
@@ -15,6 +22,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [09.1] | Add Proxmox snapshot lifecycle (`pve_snapshot_list` and `pve_snapshot_action`) | `1c5bf54` | 2026-12-02 |
 | [07.2] | Add batch remote dispatcher deployment script | `bac4985` | 2026-11-29 |
 | [08.1] | Reduce token footprint in `service_triage` and `host_network` | `c2d3e83` | 2026-11-21 |
 | [01.1] | Harden remote dispatcher triage, stack lookup, identifier validation, and readonly mode | `6b9e9c8` | 2026-11-21 |
@@ -40,7 +48,7 @@
 
 ## Backlog (Upcoming, in priority order)
 
-*(empty)*
+- `[09.3]` Add local VM profile template (`profiles/TEMPLATE.md` + `.gitignore`) and operational skills (`.agent/skills/vm-onboarding/SKILL.md`, `.agent/skills/vm-safe-ops/SKILL.md`)
 
 ---
 
