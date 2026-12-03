@@ -15,6 +15,8 @@ hosts:
     allowed_containers: [web]
     restart_units: [docker]
     allowed_vmids: [101]
+    allowed_stack_roots: [apps]
+    allowed_repo_prefixes: ['git@github.com:org/']
     role: app
     tags: [docker]
   core:
@@ -22,6 +24,8 @@ hosts:
     tier: critical
     allowed_stacks: [mon]
     restart_units: [docker]
+    allowed_stack_roots: [apps]
+    allowed_repo_prefixes: ['git@github.com:org/']
   vault:
     ssh_host: vault-ssh
     tier: sensitive
@@ -356,4 +360,50 @@ def test_pve_notes_set_stdin_and_policy(ssh) -> None:
         run(server.pve_notes_set("worker", 102, notes))
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.pve_notes_set("vault", 101, notes, confirm=True))
+    assert len(ssh["calls"]) == before
+
+
+def test_list_hosts_exposes_allowed_stack_roots(ssh) -> None:
+    by_name = {h["name"]: h for h in run(server.list_hosts())}
+    assert by_name["worker"]["allowed_stack_roots"] == ["apps"]
+    assert by_name["vault"]["allowed_stack_roots"] == []
+
+
+def test_stack_bootstrap_git_and_compose(ssh, monkeypatch) -> None:
+    timeouts = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro, *args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return await orig_wait_for(coro, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+
+    run(server.stack_bootstrap("worker", "apps", "myapp", "git", repo_url="git@github.com:org/myapp.git"))
+    assert ssh["calls"][-1][-1] == "stack-bootstrap apps myapp git git@github.com:org/myapp.git"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.DEVNULL
+    assert timeouts[-1] == 180
+
+    compose_yaml = "services:\n  web:\n    image: nginx:alpine\n"
+    run(server.stack_bootstrap("worker", "apps", "myapp2", "compose", compose_yaml=compose_yaml))
+    assert ssh["calls"][-1][-1] == "stack-bootstrap apps myapp2 compose"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == compose_yaml.encode("utf-8")
+    assert timeouts[-1] == 180
+
+    before = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(
+            server.stack_bootstrap(
+                "core", "apps", "myapp2", "compose", compose_yaml=compose_yaml, confirm=False
+            )
+        )
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(
+            server.stack_bootstrap(
+                "vault", "apps", "myapp2", "compose", compose_yaml=compose_yaml, confirm=True
+            )
+        )
+    with pytest.raises(PolicyError, match="secrets"):
+        run(server.stack_bootstrap("worker", "apps", "myapp2", "compose", compose_yaml="DB_PASSWORD=hunter2"))
     assert len(ssh["calls"]) == before

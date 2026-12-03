@@ -6,11 +6,15 @@ set -euo pipefail
 
 AUDIT_TAG="infra-agent-ctl"
 STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
+ROOTS_CONFIG="/etc/infra-agent-ctl/roots.conf"
+REPOS_CONFIG="/etc/infra-agent-ctl/repos.conf"
 MODE_FILE="/etc/infra-agent-ctl/mode"
 VMIDS_CONFIG="/etc/infra-agent-ctl/vmids.conf"
 GIT_DEPLOY_KEY="/etc/infra-agent-ctl/git_deploy_key"
 # INVARIANT: byte cap must stay identical to _PVE_NOTES_MAX_BYTES in policy.py.
 PVE_NOTES_MAX_BYTES=16384
+# INVARIANT: byte cap must stay identical to _COMPOSE_YAML_MAX_BYTES in policy.py.
+COMPOSE_YAML_MAX_BYTES=65536
 
 log_audit() {
     logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
@@ -410,6 +414,107 @@ case "$subcmd" in
                 fail "unsupported stack-apply action: $action"
                 ;;
         esac
+        ;;
+
+    stack-bootstrap)
+        require_writable
+        [[ ${#args[@]} -ge 4 ]] || fail "usage: stack-bootstrap <root> <stack> <git|compose> [repo_url]"
+        root="${args[1]}"
+        stack="${args[2]}"
+        source="${args[3]}"
+        validate_ident "$root"
+        validate_ident "$stack"
+
+        [[ -f "$ROOTS_CONFIG" ]] || fail "roots config not found ($ROOTS_CONFIG)"
+        root_dir=$(awk -F= -v k="$root" '$1 == k {print substr($0, length(k) + 2); exit}' "$ROOTS_CONFIG")
+        [[ -n "$root_dir" ]] || fail "stack root '$root' not in allowlist"
+        root_dir="${root_dir%/}"
+        [[ -d "$root_dir" ]] || fail "stack root directory does not exist: $root_dir"
+
+        if [[ -f "$STACKS_CONFIG" ]]; then
+            existing=$(awk -F= -v k="$stack" '$1 == k {print $0; exit}' "$STACKS_CONFIG")
+            [[ -z "$existing" ]] || fail "stack '$stack' already exists in $STACKS_CONFIG"
+        fi
+        stack_dir="${root_dir}/${stack}"
+        [[ ! -e "$stack_dir" ]] || fail "stack directory already exists: $stack_dir"
+
+        bootstrap_committed=0
+        tmp_compose=""
+        cleanup_bootstrap() {
+            [[ -n "$tmp_compose" ]] && rm -f "$tmp_compose"
+            if (( ! bootstrap_committed )); then
+                rm -rf "$stack_dir"
+                if [[ -f "$STACKS_CONFIG" ]]; then
+                    local tmp_stacks
+                    tmp_stacks=$(mktemp)
+                    awk -F= -v k="$stack" '$1 != k {print}' "$STACKS_CONFIG" > "$tmp_stacks" && mv "$tmp_stacks" "$STACKS_CONFIG" || rm -f "$tmp_stacks"
+                fi
+            fi
+        }
+        trap cleanup_bootstrap EXIT
+
+        case "$source" in
+            git)
+                [[ ${#args[@]} -eq 5 ]] || fail "usage: stack-bootstrap <root> <stack> git <repo_url>"
+                repo_url="${args[4]}"
+                [[ "$repo_url" != -* ]] || fail "invalid repo_url: leading '-' forbidden"
+                [[ -f "$REPOS_CONFIG" ]] || fail "repos config not found ($REPOS_CONFIG)"
+                repo_allowed=0
+                while IFS= read -r prefix || [[ -n "$prefix" ]]; do
+                    [[ -z "$prefix" || "$prefix" == \#* ]] && continue
+                    if [[ "$repo_url" == "$prefix"* ]]; then
+                        repo_allowed=1
+                        break
+                    fi
+                done < "$REPOS_CONFIG"
+                (( repo_allowed )) || fail "repo_url '$repo_url' not in allowlist ($REPOS_CONFIG)"
+
+                # INVARIANT: GIT_SSH_COMMAND forces non-interactive BatchMode=yes and pins the optional deploy key.
+                if [[ -f "$GIT_DEPLOY_KEY" ]]; then
+                    printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
+                else
+                    git_ssh_cmd="ssh -o BatchMode=yes"
+                fi
+                GIT_SSH_COMMAND="$git_ssh_cmd" git clone -- "$repo_url" "$stack_dir"
+                ;;
+            compose)
+                [[ ${#args[@]} -eq 4 ]] || fail "usage: stack-bootstrap <root> <stack> compose"
+                tmp_compose=$(mktemp)
+                head -c $((COMPOSE_YAML_MAX_BYTES + 1)) > "$tmp_compose"
+                compose_bytes=$(wc -c < "$tmp_compose" | tr -d '[:space:]')
+                if (( compose_bytes == 0 )); then
+                    fail "compose_yaml payload is empty"
+                fi
+                if (( compose_bytes > COMPOSE_YAML_MAX_BYTES )); then
+                    fail "compose_yaml payload exceeds ${COMPOSE_YAML_MAX_BYTES} bytes"
+                fi
+                non_nul_bytes=$(tr -d '\0' < "$tmp_compose" | wc -c | tr -d '[:space:]')
+                if (( non_nul_bytes != compose_bytes )); then
+                    fail "compose_yaml payload must not contain NUL bytes"
+                fi
+                mkdir -p "$stack_dir"
+                chmod 0755 "$stack_dir"
+                cp "$tmp_compose" "${stack_dir}/docker-compose.yml"
+                chmod 0644 "${stack_dir}/docker-compose.yml"
+                rm -f "$tmp_compose"
+                tmp_compose=""
+                ;;
+            *)
+                fail "unsupported stack-bootstrap source: $source (use git or compose)"
+                ;;
+        esac
+
+        cd "$stack_dir"
+        docker compose config --quiet
+        if [[ -f "${stack_dir}/.env.example" && ! -f "${stack_dir}/.env" ]]; then
+            echo "NOTICE: .env.example found without .env; create ${stack_dir}/.env on the host before starting if required."
+        fi
+        if [[ -s "$STACKS_CONFIG" && -n "$(tail -c1 "$STACKS_CONFIG")" ]]; then
+            printf '\n' >> "$STACKS_CONFIG"
+        fi
+        printf '%s=%s\n' "$stack" "$stack_dir" >> "$STACKS_CONFIG"
+        bootstrap_committed=1
+        echo "bootstrapped stack '${stack}' at '${stack_dir}' (source: ${source})"
         ;;
 
     *)

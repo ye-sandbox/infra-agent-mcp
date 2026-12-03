@@ -19,6 +19,7 @@ from infra_agent_mcp.policy import (
     check_pve_notes_set,
     check_pve_snapshot_action,
     check_stack_apply,
+    check_stack_bootstrap,
     check_unit_restart,
     load_hosts,
     redact_secrets,
@@ -165,6 +166,7 @@ async def list_hosts() -> list[dict[str, object]]:
             "containers_scope": "allowlist" if h.allowed_containers else "any",
             "restart_units": list(h.restart_units),
             "allowed_vmids": list(h.allowed_vmids),
+            "allowed_stack_roots": list(h.allowed_stack_roots),
             "role": h.role,
             "tags": list(h.tags),
         }
@@ -298,6 +300,46 @@ async def stack_apply(
     check_stack_apply(cfg, stack, action, confirm)
     timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
     return await _run_remote(cfg, f"stack-apply {stack} {action}", timeout_s=timeout_s)
+
+
+@mcp.tool(annotations=_WRITE)
+async def stack_bootstrap(
+    host: str,
+    root: str,
+    stack: str,
+    source: Literal["git", "compose"],
+    repo_url: str = "",
+    compose_yaml: str = "",
+    confirm: bool = False,
+) -> str:
+    """Bootstrap a new Docker Compose stack under an allowlisted stack root and register it.
+
+    - source="git": clones repo_url (matching allowed_repo_prefixes) into <root_dir>/<stack>.
+    - source="compose": writes compose_yaml over SSH stdin to <root_dir>/<stack>/docker-compose.yml.
+    Validates with `docker compose config --quiet` and rolls back on failure; critical needs confirm=True.
+    """
+    cfg = _get_host(host)
+    check_stack_bootstrap(
+        cfg,
+        root,
+        stack,
+        source,
+        repo_url=repo_url,
+        compose_yaml=compose_yaml,
+        confirm=confirm,
+    )
+    if source == "git":
+        return await _run_remote(
+            cfg,
+            f"stack-bootstrap {root} {stack} git {repo_url}",
+            timeout_s=_SSH_BUILD_TIMEOUT_S,
+        )
+    return await _run_remote(
+        cfg,
+        f"stack-bootstrap {root} {stack} compose",
+        stdin_data=compose_yaml,
+        timeout_s=_SSH_BUILD_TIMEOUT_S,
+    )
 
 
 @mcp.tool(annotations=_WRITE)

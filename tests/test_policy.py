@@ -8,6 +8,7 @@ from infra_agent_mcp.policy import (
     check_pve_notes_set,
     check_pve_snapshot_action,
     check_stack_apply,
+    check_stack_bootstrap,
     check_unit_restart,
     load_hosts,
     redact_secrets,
@@ -339,3 +340,99 @@ def test_vm_profile_template_is_notes_compatible() -> None:
     template = (Path(__file__).resolve().parents[1] / "profiles" / "TEMPLATE.md").read_text(encoding="utf-8")
     host = HostConfig(name="pve", ssh_host="pve", tier="operational", allowed_vmids=(101,))
     check_pve_notes_set(host, 101, template, confirm=False)
+
+
+def test_load_hosts_stack_roots_and_repo_prefixes(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text(
+        "hosts:\n  a:\n    ssh_host: a\n    tier: operational\n"
+        "    allowed_stack_roots: [apps]\n"
+        "    allowed_repo_prefixes: ['git@github.com:org/']\n"
+    )
+    h = load_hosts(f)["a"]
+    assert h.allowed_stack_roots == ("apps",)
+    assert h.allowed_repo_prefixes == ("git@github.com:org/",)
+
+    f_sens_roots = tmp_path / "s1.yaml"
+    f_sens_roots.write_text("hosts:\n  a:\n    ssh_host: a\n    allowed_stack_roots: [apps]\n")
+    with pytest.raises(PolicyError, match="allowed_stack_roots"):
+        load_hosts(f_sens_roots)
+
+    f_sens_repos = tmp_path / "s2.yaml"
+    f_sens_repos.write_text("hosts:\n  a:\n    ssh_host: a\n    allowed_repo_prefixes: ['https://github.com/org/']\n")
+    with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
+        load_hosts(f_sens_repos)
+
+
+def test_check_stack_bootstrap_policy() -> None:
+    def mk(tier, roots=("apps",), prefixes=("git@github.com:org/",)):
+        return HostConfig(
+            name="h",
+            ssh_host="h",
+            tier=tier,
+            allowed_stack_roots=roots,
+            allowed_repo_prefixes=prefixes,
+        )
+
+    clean_compose = "services:\n  web:\n    image: nginx:alpine\n"
+    check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="git@github.com:org/myapp.git")
+    check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml=clean_compose)
+
+    # critical requires confirm=True
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_bootstrap(
+            mk("critical"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=False
+        )
+    check_stack_bootstrap(
+        mk("critical"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=True
+    )
+
+    # sensitive denied
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_bootstrap(
+            mk("sensitive"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=True
+        )
+
+    # invalid identifiers and source
+    with pytest.raises(PolicyError, match="Invalid root"):
+        check_stack_bootstrap(mk("operational"), "../etc", "myapp", "compose", compose_yaml=clean_compose)
+    with pytest.raises(PolicyError, match="Invalid stack"):
+        check_stack_bootstrap(mk("operational"), "apps", "-rf", "compose", compose_yaml=clean_compose)
+    with pytest.raises(PolicyError, match="Unsupported bootstrap source"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "tarball")
+
+    # root allowlist
+    with pytest.raises(PolicyError, match="allowed_stack_roots"):
+        check_stack_bootstrap(mk("operational"), "other", "myapp", "compose", compose_yaml=clean_compose)
+
+    # git repo_url validation & prefix allowlist
+    with pytest.raises(PolicyError, match="Invalid repo_url"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="")
+    with pytest.raises(PolicyError, match="Invalid repo_url"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="--upload-pack=evil")
+    with pytest.raises(PolicyError, match="Invalid repo_url"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="git@github.com:org/a b")
+    with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="https://evil.com/org/myapp.git")
+    with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
+        check_stack_bootstrap(
+            mk("operational", prefixes=()),
+            "apps",
+            "myapp",
+            "git",
+            repo_url="git@github.com:org/myapp.git",
+        )
+
+    # compose_yaml validation: empty, NUL, size, secrets
+    with pytest.raises(PolicyError, match="required"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml="   ")
+    with pytest.raises(PolicyError, match="NUL"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml="services:\x00:")
+    with pytest.raises(PolicyError, match="65536-byte limit"):
+        check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml="a" * 65_537)
+    for leaked in (
+        "services:\n  web:\n    environment:\n      DB_PASSWORD=hunter2\n",
+        "services:\n  web:\n    environment:\n      TOKEN: ghp_" + "a" * 36 + "\n",
+    ):
+        with pytest.raises(PolicyError, match="secrets"):
+            check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml=leaked)

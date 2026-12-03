@@ -44,6 +44,9 @@ _SNAPSHOT_AGENT_PREFIX = "agent-"
 # INVARIANT: byte cap must stay identical to PVE_NOTES_MAX_BYTES in remote/infra-agent-ctl.
 _PVE_NOTES_MAX_BYTES = 16_384
 
+# INVARIANT: byte cap must stay identical to COMPOSE_YAML_MAX_BYTES in remote/infra-agent-ctl.
+_COMPOSE_YAML_MAX_BYTES = 65_536
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -61,6 +64,8 @@ class HostConfig:
     )  # empty = any container
     restart_units: tuple[str, ...] = field(default_factory=tuple)
     allowed_vmids: tuple[int, ...] = field(default_factory=tuple)
+    allowed_stack_roots: tuple[str, ...] = field(default_factory=tuple)
+    allowed_repo_prefixes: tuple[str, ...] = field(default_factory=tuple)
     # Informational metadata only: never consulted by any policy check.
     role: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
@@ -106,6 +111,17 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
                 f"Host '{name}' is tier 'sensitive' (read-only): remove allowed_vmids "
                 "or change the tier to 'critical' or 'operational'."
             )
+        # INVARIANT: same rationale as restart_units; stack_bootstrap refuses sensitive hosts.
+        if tier == "sensitive" and cfg.get("allowed_stack_roots"):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove allowed_stack_roots "
+                "or change the tier to 'critical' or 'operational'."
+            )
+        if tier == "sensitive" and cfg.get("allowed_repo_prefixes"):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove allowed_repo_prefixes "
+                "or change the tier to 'critical' or 'operational'."
+            )
         hosts[name] = HostConfig(
             name=name,
             ssh_host=cfg["ssh_host"],
@@ -115,6 +131,8 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
             allowed_containers=tuple(cfg.get("allowed_containers") or ()),
             restart_units=tuple(cfg.get("restart_units") or ()),
             allowed_vmids=vmids,
+            allowed_stack_roots=tuple(cfg.get("allowed_stack_roots") or ()),
+            allowed_repo_prefixes=tuple(cfg.get("allowed_repo_prefixes") or ()),
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
@@ -176,6 +194,69 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
             )
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
+        )
+
+
+def check_stack_bootstrap(
+    host: HostConfig,
+    root: str,
+    stack: str,
+    source: str,
+    repo_url: str = "",
+    compose_yaml: str = "",
+    confirm: bool = False,
+) -> None:
+    """Enforce per-tier policy, root/repo allowlists, and secret checks before stack-bootstrap."""
+    validate_identifier(root, "root")
+    validate_identifier(stack, "stack")
+    if source not in ("git", "compose"):
+        raise PolicyError(f"Unsupported bootstrap source: '{source}' (use git or compose).")
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': stack bootstrap is disabled."
+        )
+    if root not in host.allowed_stack_roots:
+        allowed = ", ".join(host.allowed_stack_roots) or "none configured"
+        raise PolicyError(
+            f"Stack root '{root}' is not in allowed_stack_roots for host '{host.name}' "
+            f"(allowed: {allowed})."
+        )
+    if source == "git":
+        if (
+            not repo_url
+            or any(c.isspace() for c in repo_url)
+            or "\x00" in repo_url
+            or repo_url.startswith("-")
+        ):
+            raise PolicyError(
+                "Invalid repo_url: must be non-empty without whitespace, NUL bytes, or leading '-'."
+            )
+        if not host.allowed_repo_prefixes or not any(
+            repo_url.startswith(prefix) for prefix in host.allowed_repo_prefixes
+        ):
+            allowed = ", ".join(host.allowed_repo_prefixes) or "none configured"
+            raise PolicyError(
+                f"Repository '{repo_url}' does not match allowed_repo_prefixes for host '{host.name}' "
+                f"(allowed: {allowed})."
+            )
+    else:
+        if not compose_yaml or not compose_yaml.strip():
+            raise PolicyError("compose_yaml is required when source='compose'.")
+        if "\x00" in compose_yaml:
+            raise PolicyError("compose_yaml must not contain NUL bytes.")
+        encoded_len = len(compose_yaml.encode("utf-8"))
+        if encoded_len > _COMPOSE_YAML_MAX_BYTES:
+            raise PolicyError(
+                f"compose_yaml is {encoded_len} bytes, exceeding the {_COMPOSE_YAML_MAX_BYTES}-byte limit."
+            )
+        # INVARIANT: never write inline secrets into compose files; fail closed if redaction changes input.
+        if redact_secrets(compose_yaml) != compose_yaml:
+            raise PolicyError(
+                "compose_yaml appears to contain secrets or credentials; use .env on the host instead."
+            )
+    if host.tier == "critical" and not confirm:
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True to bootstrap stack '{stack}'."
         )
 
 

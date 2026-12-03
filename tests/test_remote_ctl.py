@@ -583,3 +583,138 @@ def test_pve_notes_set_stdin_and_guardrails(pve_env, tmp_path) -> None:
     (pve_env["conf"] / "vmids.conf").unlink()
     r_noconf, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"ok", qm="101")
     assert r_noconf.returncode != 0 and "vmids config not found" in r_noconf.stderr
+
+
+def _setup_bootstrap_env(env, tmp_path):
+    roots_dir = tmp_path / "roots" / "apps"
+    roots_dir.mkdir(parents=True)
+    (env["conf"] / "roots.conf").write_text(f"apps={roots_dir}\n")
+    (env["conf"] / "repos.conf").write_text("git@github.com:org/\n# comment\n")
+
+    fake_git = """#!/usr/bin/env bash
+echo "git $*" >> "$FAKE_LOG"
+echo "GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-}" >> "$FAKE_LOG"
+if [[ "$1" == "clone" ]]; then
+    target="${@: -1}"
+    mkdir -p "$target"
+    printf 'services:\\n  web:\\n    image: nginx:alpine\\n' > "$target/docker-compose.yml"
+    if [[ "${FAKE_CREATE_ENV_EXAMPLE:-0}" == "1" ]]; then
+        printf 'FOO=bar\\n' > "$target/.env.example"
+    fi
+fi
+"""
+    git_bin = env["bin"] / "git"
+    git_bin.write_text(fake_git)
+    git_bin.chmod(0o755)
+
+    fake_docker = """#!/usr/bin/env bash
+echo "docker $*" >> "$FAKE_LOG"
+if [[ "${FAKE_DOCKER_CONFIG_FAIL:-0}" == "1" ]] && [[ "$*" == *"compose config"* ]]; then
+    echo "invalid compose" >&2
+    exit 1
+fi
+"""
+    docker_bin = env["bin"] / "docker"
+    docker_bin.write_text(fake_docker)
+    docker_bin.chmod(0o755)
+    return roots_dir
+
+
+def _call_bootstrap(env, command, stdin_bytes=None, extra_env=None):
+    e = {
+        "PATH": f"{env['bin']}:/usr/bin:/bin",
+        "FAKE_LOG": str(env["log"]),
+        "USER": "tester",
+        "SSH_ORIGINAL_COMMAND": command,
+    }
+    if extra_env:
+        e.update(extra_env)
+    r = subprocess.run(
+        [BASH, str(env["script"])],
+        env=e,
+        input=stdin_bytes,
+        capture_output=True,
+        check=False,
+    )
+    return (
+        subprocess.CompletedProcess(
+            r.args,
+            r.returncode,
+            r.stdout.decode("utf-8", errors="replace"),
+            r.stderr.decode("utf-8", errors="replace"),
+        ),
+        env["log"].read_text(),
+    )
+
+
+def test_stack_bootstrap_git_and_env_example(env, tmp_path) -> None:
+    roots_dir = _setup_bootstrap_env(env, tmp_path)
+    (env["conf"] / "git_deploy_key").write_text("KEY")
+
+    r, log = _call_bootstrap(
+        env,
+        "stack-bootstrap apps myapp git git@github.com:org/myapp.git",
+        extra_env={"FAKE_CREATE_ENV_EXAMPLE": "1"},
+    )
+    assert r.returncode == 0, r.stderr
+    assert "NOTICE: .env.example found without .env" in r.stdout
+    assert "git clone -- git@github.com:org/myapp.git" in log
+    assert "BatchMode=yes" in log
+    assert "IdentitiesOnly=yes" in log
+    assert "docker compose config --quiet" in log
+    assert (roots_dir / "myapp" / "docker-compose.yml").exists()
+    assert f"myapp={roots_dir / 'myapp'}" in (env["conf"] / "stacks.conf").read_text()
+
+
+def test_stack_bootstrap_compose_stdin_and_rollback(env, tmp_path) -> None:
+    roots_dir = _setup_bootstrap_env(env, tmp_path)
+    compose = b"services:\n  web:\n    image: nginx:alpine\n"
+
+    # Rollback on docker compose config failure: directory & stacks.conf entry must not persist.
+    r_fail, _ = _call_bootstrap(
+        env,
+        "stack-bootstrap apps badapp compose",
+        stdin_bytes=compose,
+        extra_env={"FAKE_DOCKER_CONFIG_FAIL": "1"},
+    )
+    assert r_fail.returncode != 0
+    assert not (roots_dir / "badapp").exists()
+    assert "badapp=" not in (env["conf"] / "stacks.conf").read_text()
+
+    # Valid compose succeeds and registers in stacks.conf.
+    r_ok, _ = _call_bootstrap(
+        env,
+        "stack-bootstrap apps goodapp compose",
+        stdin_bytes=compose,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert (roots_dir / "goodapp" / "docker-compose.yml").read_bytes() == compose
+    assert f"goodapp={roots_dir / 'goodapp'}" in (env["conf"] / "stacks.conf").read_text()
+
+    # Rejects duplicate stack in stacks.conf and existing directory.
+    r_dup, _ = _call_bootstrap(env, "stack-bootstrap apps goodapp compose", stdin_bytes=compose)
+    assert r_dup.returncode != 0 and "already exists" in r_dup.stderr
+
+
+def test_stack_bootstrap_allowlists_and_readonly(env, tmp_path) -> None:
+    _setup_bootstrap_env(env, tmp_path)
+    compose = b"services:\n  web:\n    image: nginx:alpine\n"
+
+    # Unknown root denied.
+    r_root, _ = _call_bootstrap(env, "stack-bootstrap unknown myapp compose", stdin_bytes=compose)
+    assert r_root.returncode != 0 and "not in allowlist" in r_root.stderr
+
+    # Disallowed repo prefix denied.
+    r_repo, _ = _call_bootstrap(env, "stack-bootstrap apps myapp git https://evil.com/org/myapp.git")
+    assert r_repo.returncode != 0 and "not in allowlist" in r_repo.stderr
+
+    # NUL byte and oversize compose denied.
+    r_nul, _ = _call_bootstrap(env, "stack-bootstrap apps myapp compose", stdin_bytes=b"services:\x00")
+    assert r_nul.returncode != 0 and "NUL bytes" in r_nul.stderr
+    r_big, _ = _call_bootstrap(env, "stack-bootstrap apps myapp compose", stdin_bytes=b"a" * 65537)
+    assert r_big.returncode != 0 and "exceeds 65536 bytes" in r_big.stderr
+
+    # Readonly mode blocks stack-bootstrap.
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = _call_bootstrap(env, "stack-bootstrap apps myapp compose", stdin_bytes=compose)
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
