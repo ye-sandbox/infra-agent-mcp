@@ -7,12 +7,10 @@
 
 ## Active Task
 
-### `[10.2]` Add named stack roots and `stack_bootstrap` (`git` + `compose`)
+### `[10.3]` Update `deploy/install-remote.sh`, docs, and contracts for managed stack roots and `stack_bootstrap`
 
-- [ ] Extend `HostConfig` and `load_hosts()` in `src/infra_agent_mcp/policy.py` with `allowed_stack_roots` and `allowed_repo_prefixes` (rejecting both on `sensitive` hosts at load), expose `allowed_stack_roots` in `list_hosts()`, and add `check_stack_bootstrap()` enforcing identifier/allowlist checks, repo prefix matching, fail-closed `compose_yaml` size/NUL/secret checks (`redact_secrets`), and `confirm=True` on `critical` hosts.
-- [ ] Add destructive `stack_bootstrap(host, root, stack, source, repo_url="", compose_yaml="", confirm=False)` in `src/infra_agent_mcp/server.py`, piping `compose_yaml` over SSH `stdin` for `source="compose"` and using the `180s` timeout.
-- [ ] Implement `stack-bootstrap` in `remote/infra-agent-ctl`: require writable mode, resolve `<root>` literally from `/etc/infra-agent-ctl/roots.conf`, reject existing stack directories/entries, support `git` (`/etc/infra-agent-ctl/repos.conf` prefix allowlist + `GIT_SSH_COMMAND` `BatchMode=yes` with optional `git_deploy_key`) and `compose` (`stdin` -> `docker-compose.yml`), validate with `docker compose config --quiet`, check `.env.example`, register in `stacks.conf`, and roll back directory/entry on failure.
-- [ ] Add unit and mocked integration tests in `tests/test_policy.py`, `tests/test_server.py`, and `tests/test_remote_ctl.py` covering `roots.conf`/`repos.conf` allowlists, `sensitive`/`readonly` denials, fail-closed secret rejection, `.env.example` check, and rollback cleanup on failure.
+- [ ] Update `deploy/install-remote.sh` with `--roots`, `--repos`, and `--deploy-key` flags (and unit tests in `tests/test_install_remote.py`).
+- [ ] Synchronize `hosts.example.yaml`, `README.md`, `README.pt-br.md`, `.agent/NOTES.md`, and `docs/adr/decisions.md` for `allowed_stack_roots`, `allowed_repo_prefixes`, `roots.conf`, `repos.conf`, and `stack_bootstrap`.
 - [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh`, `git diff --check`) and create an atomic Conventional Commit.
 
 ---
@@ -21,6 +19,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [10.2] | Add named stack roots and `stack_bootstrap` (`git` + `compose`) | `c7f080a` | 2026-12-02 |
 | [10.1] | Extend `stack_apply` with `build`, `up-build`, `deploy`, and guarded `down` | `af2bd98` | 2026-12-02 |
 | [09.3] | Add local VM profile template and operational skills (`vm-onboarding`, `vm-safe-ops`) | `ba98fc2` | 2026-12-02 |
 | [09.2] | Add Proxmox VM notes sync (`pve_notes_get` and `pve_notes_set`) | `cb0779c` | 2026-12-02 |
@@ -50,7 +49,6 @@
 
 ## Backlog (Upcoming, in priority order)
 
-- `[10.3]` Update `deploy/install-remote.sh` (`--roots`, `--repos`, `--deploy-key`), `hosts.example.yaml`, `README.md`, `README.pt-br.md`, `.agent/NOTES.md`, and `docs/adr/decisions.md` for managed stack roots and `stack_bootstrap`
 - `[10.4]` Create `.agent/skills/project-deploy/SKILL.md` (and register in `AGENTS.md` / READMEs) for lightweight agents to safely deploy and verify new projects onto target VMs using `infra-agent-mcp`
 
 ---
