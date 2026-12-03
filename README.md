@@ -175,6 +175,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 - **Local VM profiles (`profiles/TEMPLATE.md`):** Copy [`profiles/TEMPLATE.md`](profiles/TEMPLATE.md) to `profiles/<vm>.md` (gitignored via `profiles/*.md`) to maintain a compact, scrubbed operational card for each VM/LXC that syncs directly to Proxmox Notes via `pve_notes_set`.
 - **Onboarding skill ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)):** Guides strictly read-only SSH triage of a new VM -> scrubbed `profiles/<vm>.md` + `pve_notes_set` -> optional `infra-agent-ctl` bootstrap (`deploy/install-remote.sh --setup-user`) and `hosts.yaml`/`stacks.conf` snippet generation.
 - **Safe maintenance skill ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)):** Guides snapshot-gated SSH maintenance (OS patching, CVE remediation, upgrades) -> load profile -> create `agent-<YYYYMMDD>-<slug>` snapshot -> apply with prompt-injection hygiene -> run smoke tests -> rollback on failure -> sync profile.
+- **Project deploy skill ([`.agent/skills/project-deploy/SKILL.md`](.agent/skills/project-deploy/SKILL.md)):** Guides lightweight agents through preflight (`list_hosts`, `host_vitals`, `service_triage`) -> `stack_bootstrap` (`git` / `compose`) -> `stack_plan` & `stack_apply` (`deploy`, `up-build`, `pull-up`) -> verification (`stack_logs`, `service_triage`) -> rollback & cleanup rules.
 
 ## Development
 
@@ -182,7 +183,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 
 ```text
 infra-agent-mcp/
-├── .agent/skills/           # Operational skills (vm-onboarding, vm-safe-ops)
+├── .agent/skills/           # Operational skills (vm-onboarding, vm-safe-ops, project-deploy)
 ├── deploy/                  # Remote installer, batch updater, and sudoers template
 ├── docs/adr/                # Architectural decision log
 ├── profiles/                # VM profile template (profiles/*.md gitignored)

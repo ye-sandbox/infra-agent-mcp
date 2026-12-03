@@ -155,6 +155,7 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 - **Perfis locais de VM (`profiles/TEMPLATE.md`):** Copie [`profiles/TEMPLATE.md`](profiles/TEMPLATE.md) para `profiles/<vm>.md` (ignorado pelo Git via `profiles/*.md`) para manter um cartão operacional compacto e higienizado por VM/LXC, sincronizável com as Notas do Proxmox via `pve_notes_set`.
 - **Skill de onboarding ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)):** Guia triagem SSH estritamente somente leitura de uma nova VM -> gera `profiles/<vm>.md` sem segredos + sincroniza via `pve_notes_set` -> opcionalmente faz o bootstrap do `infra-agent-ctl` (`deploy/install-remote.sh --setup-user`) e gera trechos de `hosts.yaml`/`stacks.conf`.
 - **Skill de manutenção segura ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)):** Guia manutenção SSH protegida por snapshot (patches de SO, remediação de CVEs, upgrades) -> lê perfil -> cria snapshot `agent-<YYYYMMDD>-<slug>` -> executa com higiene contra prompt injection -> valida smoke tests -> faz rollback em falha -> atualiza perfil.
+- **Skill de deploy de projetos ([`.agent/skills/project-deploy/SKILL.md`](.agent/skills/project-deploy/SKILL.md)):** Guia agentes leves em preflight (`list_hosts`, `host_vitals`, `service_triage`) -> `stack_bootstrap` (`git` / `compose`) -> `stack_plan` e `stack_apply` (`deploy`, `up-build`, `pull-up`) -> verificação (`stack_logs`, `service_triage`) -> regras de rollback e limpeza.
 
 ## Desenvolvimento
 
@@ -162,7 +163,7 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 
 ```text
 infra-agent-mcp/
-├── .agent/skills/           # Skills operacionais (vm-onboarding, vm-safe-ops)
+├── .agent/skills/           # Skills operacionais (vm-onboarding, vm-safe-ops, project-deploy)
 ├── deploy/                  # Instalador remoto, atualizador em lote e sudoers
 ├── docs/adr/                # Log de decisões arquiteturais
 ├── profiles/                # Template de perfil de VM (profiles/*.md ignorados no Git)
