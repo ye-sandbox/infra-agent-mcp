@@ -68,7 +68,7 @@ monitoring=/opt/stacks/monitoring
 command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
 ```
 
-3. Opcional — ative o modo somente leitura no próprio host remoto (bloqueia `stack-apply` e `unit-restart`):
+3. Opcional — ative o modo somente leitura no próprio host remoto (bloqueia `stack-apply`, `unit-restart`, `docker-prune`, `pve-guest` e `pve-snapshot`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -94,6 +94,7 @@ Veja [`hosts.example.yaml`](hosts.example.yaml) para um template completo. Cada 
 | `allowed_stacks` | Lista de stacks Compose permitidas para `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
 | `allowed_units` | Lista de units systemd permitidas para `service_logs` (`source="journal"`) | `[]` |
 | `allowed_containers` | Lista de containers Docker permitidos para `service_logs` (`[]` = qualquer container) | `[]` |
+| `allowed_vmids` | VMIDs Proxmox (100..999999999) permitidos para `pve_guest_action` e `pve_snapshot_action`; também devem constar em `/etc/infra-agent-ctl/vmids.conf` (recusado em hosts `sensitive`) | `[]` |
 | `restart_units` | Lista de units systemd permitidas para `unit_restart` | `[]` |
 
 ### Matriz de Políticas por Tier
@@ -131,7 +132,9 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 |---|---|---|---|
 | `list_hosts` | Read-only | *(nenhum)* | *(YAML local)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
-| `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
+| `pve_guest_action` | Destrutiva | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
+| `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
+| `pve_snapshot_action` | Destrutiva | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` exigem prefixo `agent-`) |
 | `service_triage` | Read-only | `host: str` | `triage` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |

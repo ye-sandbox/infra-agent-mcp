@@ -5,11 +5,13 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_pve_guest_action,
+    check_pve_snapshot_action,
     check_stack_apply,
     check_unit_restart,
     load_hosts,
     redact_secrets,
     validate_identifier,
+    validate_snapshot_name,
 )
 
 
@@ -208,3 +210,53 @@ def test_docker_prune_tiers() -> None:
     check_docker_prune(crit, confirm=True)
     with pytest.raises(PolicyError, match="sensitive"):
         check_docker_prune(HostConfig(name="v", ssh_host="v", tier="sensitive"), confirm=True)
+
+
+def test_validate_snapshot_name() -> None:
+    for ok in ("ab", "agent-20261202-upgrade", "pre_patch-1", "A" + "x" * 39):
+        assert validate_snapshot_name(ok) == ok
+    for bad in ("", "a", "a" * 41, "1snap", "-snap", "agent.1", "a;b", "a/b", "a b"):
+        with pytest.raises(PolicyError, match="Invalid snapshot name"):
+            validate_snapshot_name(bad)
+
+
+def test_pve_snapshot_action_policy() -> None:
+    def mk(tier):
+        return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
+
+    # operational: create direct with agent- prefix; rollback any valid name w/ confirm;
+    # delete agent- prefix w/ confirm.
+    check_pve_snapshot_action(mk("operational"), 101, "create", "agent-pre", confirm=False)
+    with pytest.raises(PolicyError, match="agent-"):
+        check_pve_snapshot_action(mk("operational"), 101, "create", "manual-snap", confirm=True)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_snapshot_action(mk("operational"), 101, "rollback", "manual-snap", confirm=False)
+    check_pve_snapshot_action(mk("operational"), 101, "rollback", "manual-snap", confirm=True)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_snapshot_action(mk("operational"), 101, "delete", "agent-pre", confirm=False)
+    check_pve_snapshot_action(mk("operational"), 101, "delete", "agent-pre", confirm=True)
+    with pytest.raises(PolicyError, match="agent-"):
+        check_pve_snapshot_action(mk("operational"), 101, "delete", "manual-snap", confirm=True)
+
+    # critical: every action requires confirm=True.
+    for action, name in (("create", "agent-pre"), ("rollback", "manual-snap"), ("delete", "agent-pre")):
+        with pytest.raises(PolicyError, match="confirm=True"):
+            check_pve_snapshot_action(mk("critical"), 101, action, name, confirm=False)
+        check_pve_snapshot_action(mk("critical"), 101, action, name, confirm=True)
+
+    # sensitive: all mutations refused.
+    for action in ("create", "rollback", "delete"):
+        with pytest.raises(PolicyError, match="sensitive"):
+            check_pve_snapshot_action(mk("sensitive"), 101, action, "agent-pre", confirm=True)
+
+    # allowlist, vmid, name, and action validation.
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        check_pve_snapshot_action(mk("operational"), 999, "create", "agent-pre", confirm=True)
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        check_pve_snapshot_action(mk("operational"), 5, "create", "agent-pre", confirm=True)
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        check_pve_snapshot_action(mk("operational"), True, "create", "agent-pre", confirm=True)
+    with pytest.raises(PolicyError, match="Invalid snapshot name"):
+        check_pve_snapshot_action(mk("operational"), 101, "rollback", "-bad", confirm=True)
+    with pytest.raises(PolicyError, match="Unsupported"):
+        check_pve_snapshot_action(mk("operational"), 101, "prune", "agent-pre", confirm=True)

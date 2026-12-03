@@ -328,3 +328,77 @@ def test_pve_guest_blocked_in_readonly_mode(pve_env) -> None:
     (pve_env["conf"] / "mode").write_text("readonly\n")
     r, _ = call_pve(pve_env, "pve-guest 101 start", qm="101")
     assert r.returncode != 0 and "readonly" in r.stderr
+
+
+def test_pve_snapshot_list_vm_lxc_and_readonly(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r_vm, log_vm = call_pve(pve_env, "pve-snapshot-list 101", qm="101")
+    assert r_vm.returncode == 0 and "qm listsnapshot 101" in log_vm
+    r_ct, log_ct = call_pve(pve_env, "pve-snapshot-list 102", pct="102")
+    assert r_ct.returncode == 0 and "pct listsnapshot 102" in log_ct
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("pve-snapshot-list 999", "no VM or container"),
+        ("pve-snapshot-list 5", "invalid vmid"),
+        ("pve-snapshot-list", "usage"),
+    ],
+)
+def test_pve_snapshot_list_denials(pve_env, command, message) -> None:
+    r, _ = call_pve(pve_env, command, qm="101")
+    assert r.returncode != 0 and message in r.stderr
+
+
+def test_pve_snapshot_actions_vm_and_lxc(pve_env) -> None:
+    r, log = call_pve(pve_env, "pve-snapshot 101 create agent-20261202-patch", qm="101")
+    assert r.returncode == 0
+    assert "qm snapshot 101 agent-20261202-patch" in log and "qm listsnapshot 101" in log
+
+    r, log = call_pve(pve_env, "pve-snapshot 101 rollback human-backup", qm="101")
+    assert r.returncode == 0 and "qm rollback 101 human-backup" in log
+
+    r, log = call_pve(pve_env, "pve-snapshot 101 delete agent-20261202-patch", qm="101")
+    assert r.returncode == 0 and "qm delsnapshot 101 agent-20261202-patch" in log
+
+    r, log = call_pve(pve_env, "pve-snapshot 102 create agent-lxc-pre", pct="102")
+    assert r.returncode == 0 and "pct snapshot 102 agent-lxc-pre" in log
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("pve-snapshot 101 create manual-snap", "requires 'agent-' prefix"),
+        ("pve-snapshot 101 delete manual-snap", "requires 'agent-' prefix"),
+        ("pve-snapshot 999 create agent-pre", "not in allowlist"),
+        ("pve-snapshot 101 prune agent-pre", "unsupported pve-snapshot action"),
+        ("pve-snapshot 5 create agent-pre", "invalid vmid"),
+        ("pve-snapshot 101 rollback -bad", "invalid snapshot name"),
+        ("pve-snapshot 101 rollback a", "invalid snapshot name"),
+        ("pve-snapshot 101 rollback " + "a" * 41, "invalid snapshot name"),
+        ("pve-snapshot 101 rollback 1snap", "invalid snapshot name"),
+        ("pve-snapshot 101 rollback bad.name", "invalid snapshot name"),
+        ("pve-snapshot 101 create", "usage"),
+    ],
+)
+def test_pve_snapshot_denials(pve_env, command, message) -> None:
+    r, log = call_pve(pve_env, command, qm="101")
+    assert r.returncode != 0 and message in r.stderr
+    assert "qm snapshot" not in log and "qm rollback" not in log and "qm delsnapshot" not in log
+
+
+def test_pve_snapshot_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    for cmd in (
+        "pve-snapshot 101 create agent-pre",
+        "pve-snapshot 101 rollback human-backup",
+        "pve-snapshot 101 delete agent-pre",
+    ):
+        r, _ = call_pve(pve_env, cmd, qm="101")
+        assert r.returncode != 0 and "readonly" in r.stderr
+    (pve_env["conf"] / "mode").unlink()
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r, _ = call_pve(pve_env, "pve-snapshot 101 create agent-pre", qm="101")
+    assert r.returncode != 0 and "vmids config not found" in r.stderr

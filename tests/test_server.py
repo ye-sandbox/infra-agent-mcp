@@ -181,11 +181,11 @@ def test_annotations_and_instructions() -> None:
     tools = {t.name: t for t in run(server.mcp.list_tools())}
     read_only = (
         "list_hosts", "host_vitals", "service_triage", "service_logs",
-        "unit_status", "stack_logs", "stack_plan", "pve_status", "host_network",
+        "unit_status", "stack_logs", "stack_plan", "pve_status", "pve_snapshot_list", "host_network",
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
-    for name in ("stack_apply", "unit_restart", "pve_guest_action", "docker_prune"):
+    for name in ("stack_apply", "unit_restart", "pve_guest_action", "pve_snapshot_action", "docker_prune"):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
     assert "list_hosts" in server.mcp.instructions
@@ -244,3 +244,34 @@ def test_pve_guest_action_policy_and_command(ssh) -> None:
         run(server.pve_guest_action("worker", 102, "start", confirm=True))
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.pve_guest_action("vault", 101, "start", confirm=True))
+
+
+def test_pve_snapshot_list_command_and_validation(ssh) -> None:
+    run(server.pve_snapshot_list("worker", 101))
+    assert ssh["calls"][-1][-1] == "pve-snapshot-list 101"
+    # Read-only: allowed on sensitive hosts as well.
+    run(server.pve_snapshot_list("vault", 205))
+    assert ssh["calls"][-1][-1] == "pve-snapshot-list 205"
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        run(server.pve_snapshot_list("worker", 5))
+
+
+def test_pve_snapshot_action_policy_and_command(ssh) -> None:
+    run(server.pve_snapshot_action("worker", 101, "create", "agent-20261202-patch"))
+    assert ssh["calls"][-1][-1] == "pve-snapshot 101 create agent-20261202-patch"
+    with pytest.raises(PolicyError, match="agent-"):
+        run(server.pve_snapshot_action("worker", 101, "create", "manual-snap", confirm=True))
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.pve_snapshot_action("worker", 101, "rollback", "manual-snap"))
+    run(server.pve_snapshot_action("worker", 101, "rollback", "manual-snap", confirm=True))
+    assert ssh["calls"][-1][-1] == "pve-snapshot 101 rollback manual-snap"
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.pve_snapshot_action("worker", 101, "delete", "agent-20261202-patch"))
+    run(server.pve_snapshot_action("worker", 101, "delete", "agent-20261202-patch", confirm=True))
+    assert ssh["calls"][-1][-1] == "pve-snapshot 101 delete agent-20261202-patch"
+    with pytest.raises(PolicyError, match="agent-"):
+        run(server.pve_snapshot_action("worker", 101, "delete", "manual-snap", confirm=True))
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        run(server.pve_snapshot_action("worker", 102, "create", "agent-pre", confirm=True))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.pve_snapshot_action("vault", 101, "create", "agent-pre", confirm=True))

@@ -38,3 +38,10 @@ type: architectural-decision-log
 - **Decision:** Require the VMID in `allowed_vmids` (local policy) and in remote `/etc/infra-agent-ctl/vmids.conf` (missing file denies). `start` is direct on `operational` hosts; `stop`/`reboot` require `confirm=True` on every tier; `critical` requires it for all actions; `sensitive` is denied and rejects `allowed_vmids` at load.
 - **Alternatives Considered:** Uniform tier rules matching `unit_restart` (rejected: allows unconfirmed `stop`).
 - **Consequences:** Operators maintain `vmids.conf` alongside `hosts.yaml`; `deploy/install-remote.sh` accepts it as an optional third argument.
+
+### [2026-12-02] Namespaced Proxmox Snapshot Lifecycle (`agent-` Prefix + Dual-Side Guardrails)
+
+- **Context:** Agents performing risky VM/LXC maintenance need pre-change snapshots and rollback capability without risking deletion or overwrite of operator-managed or backup snapshots.
+- **Decision:** Expose read-only `pve_snapshot_list` across all tiers and scoped `pve_snapshot_action` (`create`, `rollback`, `delete`) reusing the two-sided `allowed_vmids` + `vmids.conf` allowlist. Enforce Proxmox `CONFIGID_RE` (`^[a-zA-Z][a-zA-Z0-9_-]{1,39}$`) and require the `agent-` prefix on `create` and `delete` in both `policy.py` and `remote/infra-agent-ctl`. Allow `rollback` on any valid snapshot name with `confirm=True` on all tiers; require `confirm=True` on `delete` across all tiers and on `create` for `critical` hosts (`operational` allows direct `create`). Refuse all snapshot mutations on `sensitive` hosts and when remote `mode` is `readonly`.
+- **Alternatives Considered:** Allowing arbitrary snapshot names for `create`/`delete` (rejected: could delete or collide with human/scheduled backups) or restricting `rollback` to `agent-` snapshots only (rejected: operators may ask agents to roll back to a known-good manual baseline).
+- **Consequences:** Both layers must keep `validate_snapshot_name` and `agent-` prefix enforcement synchronized; `detect_pve_guest` in `remote/infra-agent-ctl` centralizes `qm`/`pct` resolution across Proxmox subcommands.

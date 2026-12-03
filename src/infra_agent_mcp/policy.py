@@ -34,6 +34,11 @@ _KEY_VALUE_RE = re.compile(
 _VMID_MIN = 100
 _VMID_MAX = 999_999_999
 
+# INVARIANT: must stay identical to validate_snapshot_name() in remote/infra-agent-ctl;
+# matches Proxmox CONFIGID_RE (starts with letter, 2..40 chars of [a-zA-Z0-9_-], no leading '-').
+_SNAPSHOT_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
+_SNAPSHOT_AGENT_PREFIX = "agent-"
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -113,9 +118,27 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
 
 def validate_identifier(value: str, label: str = "identifier") -> str:
     """Ensure identifiers contain only safe characters (no shell metacharacters or paths)."""
+    # INVARIANT: Must stay identical to validate_ident() in remote/infra-agent-ctl;
+    # leading '-' is forbidden to prevent flag injection into docker/journalctl.
     if not _IDENT_RE.match(value) or ".." in value:
         raise PolicyError(f"Invalid {label}: '{value}'")
     return value
+
+
+def validate_vmid(vmid: int) -> int:
+    """Ensure Proxmox VMID is a valid integer within Proxmox bounds."""
+    if isinstance(vmid, bool) or not isinstance(vmid, int) or not _VMID_MIN <= vmid <= _VMID_MAX:
+        raise PolicyError(f"Invalid vmid: '{vmid}' (integers {_VMID_MIN}..{_VMID_MAX} only).")
+    return vmid
+
+
+def validate_snapshot_name(name: str) -> str:
+    """Ensure Proxmox snapshot names match CONFIGID_RE and cannot inject CLI flags."""
+    if not _SNAPSHOT_NAME_RE.match(name):
+        raise PolicyError(
+            f"Invalid snapshot name: '{name}' (must match ^[a-zA-Z][a-zA-Z0-9_-]{{1,39}}$)."
+        )
+    return name
 
 
 def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) -> None:
@@ -174,8 +197,7 @@ def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bo
     """Enforce per-tier policy for Proxmox guest start/stop/reboot."""
     if action not in ("start", "stop", "reboot"):
         raise PolicyError(f"Unsupported guest action: '{action}' (use start, stop or reboot).")
-    if isinstance(vmid, bool) or not _VMID_MIN <= vmid <= _VMID_MAX:
-        raise PolicyError(f"Invalid vmid: '{vmid}' (integers {_VMID_MIN}..{_VMID_MAX} only).")
+    validate_vmid(vmid)
     if host.tier == "sensitive":
         raise PolicyError(
             f"Host '{host.name}' is tier 'sensitive': guest actions are disabled."
@@ -190,6 +212,46 @@ def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bo
         raise PolicyError(
             f"Guest action '{action}' on tier '{host.tier}' host '{host.name}' requires "
             "confirm=True after reviewing pve_status."
+        )
+
+
+def check_pve_snapshot_action(
+    host: HostConfig,
+    vmid: int,
+    action: str,
+    name: str,
+    confirm: bool,
+) -> None:
+    """Enforce per-tier policy and namespace guardrails for Proxmox snapshots."""
+    if action not in ("create", "rollback", "delete"):
+        raise PolicyError(
+            f"Unsupported snapshot action: '{action}' (use create, rollback or delete)."
+        )
+    validate_vmid(vmid)
+    validate_snapshot_name(name)
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': snapshot mutations are disabled."
+        )
+    if vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+        raise PolicyError(
+            f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
+        )
+    # INVARIANT: mirrored in remote/infra-agent-ctl; agent mutations are namespaced under
+    # 'agent-' so human/backup snapshots can never be overwritten or deleted.
+    if action in ("create", "delete") and not name.startswith(_SNAPSHOT_AGENT_PREFIX):
+        raise PolicyError(
+            f"Snapshot '{action}' requires a name starting with '{_SNAPSHOT_AGENT_PREFIX}' "
+            f"(got '{name}')."
+        )
+    # INVARIANT: rollback overwrites live guest state and delete removes recovery points,
+    # so both require confirm=True on every tier; create is direct on operational and
+    # requires confirm=True on critical.
+    if (host.tier == "critical" or action != "create") and not confirm:
+        raise PolicyError(
+            f"Snapshot action '{action}' on tier '{host.tier}' host '{host.name}' requires "
+            "confirm=True after reviewing pve_snapshot_list."
         )
 
 

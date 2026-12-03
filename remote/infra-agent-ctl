@@ -64,6 +64,26 @@ validate_vmid() {
     fi
 }
 
+# INVARIANT: must stay identical to _SNAPSHOT_NAME_RE / validate_snapshot_name() in policy.py;
+# matches Proxmox CONFIGID_RE (starts with letter, 2..40 chars of [a-zA-Z0-9_-], no leading '-').
+validate_snapshot_name() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[a-zA-Z][a-zA-Z0-9_-]{1,39}$ ]]; then
+        fail "invalid snapshot name: $val"
+    fi
+}
+
+detect_pve_guest() {
+    local vmid="$1"
+    if command -v qm >/dev/null 2>&1 && qm status "$vmid" >/dev/null 2>&1; then
+        echo "qm"
+    elif command -v pct >/dev/null 2>&1 && pct status "$vmid" >/dev/null 2>&1; then
+        echo "pct"
+    else
+        fail "no VM or container with vmid $vmid"
+    fi
+}
+
 # INVARIANT: second, independent allowlist (one vmid per line); a missing file denies everything.
 require_vmid_allowed() {
     [[ -f "$VMIDS_CONFIG" ]] || fail "vmids config not found ($VMIDS_CONFIG)"
@@ -180,15 +200,52 @@ case "$subcmd" in
             *) fail "unsupported pve-guest action: $action" ;;
         esac
         require_vmid_allowed "$vmid"
-        if qm status "$vmid" >/dev/null 2>&1; then
-            guest_tool=qm
-        elif pct status "$vmid" >/dev/null 2>&1; then
-            guest_tool=pct
-        else
-            fail "no VM or container with vmid $vmid"
-        fi
+        guest_tool=$(detect_pve_guest "$vmid")
         "$guest_tool" "$action" "$vmid"
         "$guest_tool" status "$vmid" || true
+        ;;
+
+    pve-snapshot-list)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: pve-snapshot-list <vmid>"
+        vmid="${args[1]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        guest_tool=$(detect_pve_guest "$vmid")
+        "$guest_tool" listsnapshot "$vmid"
+        ;;
+
+    pve-snapshot)
+        [[ ${#args[@]} -eq 4 ]] || fail "usage: pve-snapshot <vmid> <create|rollback|delete> <name>"
+        require_writable
+        vmid="${args[1]}"
+        action="${args[2]}"
+        snap="${args[3]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        validate_snapshot_name "$snap"
+        # INVARIANT: defense in depth matching check_pve_snapshot_action() in policy.py;
+        # agent-created snapshots are namespaced under 'agent-' so human/backup snapshots
+        # can never be overwritten or deleted, while rollback may target any valid snapshot.
+        case "$action" in
+            create)
+                [[ "$snap" == agent-* ]] || fail "snapshot create requires 'agent-' prefix: $snap"
+                pve_verb="snapshot"
+                ;;
+            rollback)
+                pve_verb="rollback"
+                ;;
+            delete)
+                [[ "$snap" == agent-* ]] || fail "snapshot delete requires 'agent-' prefix: $snap"
+                pve_verb="delsnapshot"
+                ;;
+            *)
+                fail "unsupported pve-snapshot action: $action"
+                ;;
+        esac
+        require_vmid_allowed "$vmid"
+        guest_tool=$(detect_pve_guest "$vmid")
+        "$guest_tool" "$pve_verb" "$vmid" "$snap"
+        "$guest_tool" listsnapshot "$vmid" || true
         ;;
 
     docker-logs)

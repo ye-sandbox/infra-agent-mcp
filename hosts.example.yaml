@@ -21,7 +21,7 @@ hosts:
     ssh_host: pve-node
     tier: operational
     role: proxmox
-    allowed_vmids: [101, 102]  # pve_guest_action; mirror in /etc/infra-agent-ctl/vmids.conf
+    allowed_vmids: [101, 102]  # Proxmox mutations (guest/snapshot); mirror in /etc/infra-agent-ctl/vmids.conf
 
   core-infra:
     ssh_host: core-infra

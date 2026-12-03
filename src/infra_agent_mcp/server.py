@@ -15,11 +15,13 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_pve_guest_action,
+    check_pve_snapshot_action,
     check_stack_apply,
     check_unit_restart,
     load_hosts,
     redact_secrets,
     validate_identifier,
+    validate_vmid,
 )
 
 INSTRUCTIONS = """\
@@ -178,6 +180,14 @@ async def pve_status(host: str) -> str:
 
 
 @mcp.tool(annotations=_READ)
+async def pve_snapshot_list(host: str, vmid: int) -> str:
+    """List Proxmox snapshots (`qm/pct listsnapshot`) for a VM or LXC container."""
+    cfg = _get_host(host)
+    validate_vmid(vmid)
+    return await _run_remote(cfg, f"pve-snapshot-list {vmid}")
+
+
+@mcp.tool(annotations=_READ)
 async def host_network(host: str, include_firewall: bool = False) -> str:
     """Network exposure overview: listening sockets (`ss -tulpn`), ufw and fail2ban status.
 
@@ -286,6 +296,23 @@ async def pve_guest_action(
     cfg = _get_host(host)
     check_pve_guest_action(cfg, vmid, action, confirm)
     return await _run_remote(cfg, f"pve-guest {vmid} {action}")
+
+
+@mcp.tool(annotations=_WRITE)
+async def pve_snapshot_action(
+    host: str,
+    vmid: int,
+    action: Literal["create", "rollback", "delete"],
+    name: str,
+    confirm: bool = False,
+) -> str:
+    """Create, rollback or delete a snapshot on an allowlisted Proxmox guest (allowed_vmids).
+
+    create and delete require an 'agent-' prefix; rollback and delete always require confirm=True.
+    """
+    cfg = _get_host(host)
+    check_pve_snapshot_action(cfg, vmid, action, name, confirm)
+    return await _run_remote(cfg, f"pve-snapshot {vmid} {action} {name}")
 
 
 def main() -> None:
