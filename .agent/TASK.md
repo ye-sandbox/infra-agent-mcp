@@ -15,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [12.1] | Add scoped `self_update` / `self-update` from pinned GitHub raw URL | `e512480` | 2026-12-03 |
 | [11.1] | Add `stack_updates` (and remote `stack-updates`) for low-token batch drift detection | `21c93c9` | 2026-12-03 |
 | [10.4] | Create `.agent/skills/project-deploy/SKILL.md` and register in `AGENTS.md` / READMEs | `e63b12f` | 2026-12-03 |
 | [10.3] | Update `deploy/install-remote.sh`, docs, and contracts for managed stack roots and `stack_bootstrap` | `9294a45` | 2026-12-03 |
