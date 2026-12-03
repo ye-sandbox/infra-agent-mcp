@@ -206,13 +206,16 @@ def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
     )
     fake_git.chmod(0o755)
 
+    app_dir = env["conf"].parent / "stacks" / "app"
     # Without deploy key: BatchMode=yes only, no -i key path.
     r_no_key, log_no_key = call(env, "stack-apply app deploy")
     assert r_no_key.returncode == 0
     lines = [
         line for line in log_no_key.splitlines() if line.startswith(("git ", "docker compose"))
     ]
-    assert lines[0] == "git pull --ff-only|SSH=ssh -o BatchMode=yes"
+    assert lines[0] == (
+        f"git -c safe.directory={app_dir} pull --ff-only|SSH=ssh -o BatchMode=yes"
+    )
     assert lines[1:] == [
         "docker compose config --quiet",
         "docker compose up -d --build",
@@ -226,7 +229,7 @@ def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
     r_key, log_key = call(env, "stack-apply app deploy")
     assert r_key.returncode == 0
     git_line = next(line for line in log_key.splitlines() if line.startswith("git "))
-    assert "git pull --ff-only|SSH=" in git_line
+    assert f"git -c safe.directory={app_dir} pull --ff-only|SSH=" in git_line
     assert f"-i {key_file}" in git_line
     assert "IdentitiesOnly=yes" in git_line
     assert "BatchMode=yes" in git_line
@@ -737,6 +740,9 @@ def _setup_updates_env(env, tmp_path):
 
     fake_git = """#!/usr/bin/env bash
 echo "git $*" >> "$FAKE_LOG"
+while [[ "$1" == "-c" ]]; do
+    shift 2
+done
 stack=$(basename "$PWD")
 if [[ "$1" == "status" ]]; then
     [[ "$stack" == "dirty" ]] && echo " M docker-compose.yml"

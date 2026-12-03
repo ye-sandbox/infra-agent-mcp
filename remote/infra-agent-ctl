@@ -65,6 +65,13 @@ resolve_stack_dir() {
     echo "$dir"
 }
 
+# Run git in a stack directory owned by another user without dubious-ownership failures.
+git_in_stack() {
+    local dir="$1"
+    shift
+    git -c "safe.directory=${dir}" "$@"
+}
+
 # INVARIANT: bounds must stay identical to _VMID_MIN/_VMID_MAX in policy.py.
 validate_vmid() {
     local val="$1"
@@ -326,7 +333,7 @@ case "$subcmd" in
         [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-plan <stack>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         cd "$stack_dir"
-        git status -sb 2>/dev/null || true
+        git_in_stack "$stack_dir" status -sb 2>/dev/null || true
         docker compose config --quiet && echo "compose config: OK"
         docker compose ps
         ;;
@@ -356,16 +363,16 @@ case "$subcmd" in
             running_col="${running_cnt}/${total_cnt}"
 
             if [[ -d "${stack_dir}/.git" ]]; then
-                git_dirty=$(git status --porcelain 2>/dev/null || true)
+                git_dirty=$(git_in_stack "$stack_dir" status --porcelain 2>/dev/null || true)
                 if [[ -n "$git_dirty" ]]; then
                     git_col="dirty"
                 else
-                    local_sha=$(git rev-parse --short HEAD 2>/dev/null || true)
-                    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+                    local_sha=$(git_in_stack "$stack_dir" rev-parse --short HEAD 2>/dev/null || true)
+                    branch=$(git_in_stack "$stack_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
                     ref="refs/heads/${branch}"
                     [[ -z "$branch" || "$branch" == "HEAD" ]] && ref="HEAD"
                     # INVARIANT: GIT_TERMINAL_PROMPT=0 and BatchMode=yes ensure ls-remote never hangs on auth.
-                    remote_line=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git ls-remote origin "$ref" 2>/dev/null | head -n1 || true)
+                    remote_line=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" ls-remote origin "$ref" 2>/dev/null | head -n1 || true)
                     if [[ -z "$remote_line" || -z "$local_sha" ]]; then
                         git_col="ls-remote-err"
                     else
@@ -523,9 +530,9 @@ case "$subcmd" in
                 # GIT_SSH_COMMAND forces non-interactive BatchMode=yes and pins the optional deploy key.
                 if [[ -f "$GIT_DEPLOY_KEY" ]]; then
                     printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
-                    GIT_SSH_COMMAND="$git_ssh_cmd" git pull --ff-only
+                    GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" pull --ff-only
                 else
-                    GIT_SSH_COMMAND="ssh -o BatchMode=yes" git pull --ff-only
+                    GIT_SSH_COMMAND="ssh -o BatchMode=yes" git_in_stack "$stack_dir" pull --ff-only
                 fi
                 docker compose config --quiet
                 docker compose up -d --build
