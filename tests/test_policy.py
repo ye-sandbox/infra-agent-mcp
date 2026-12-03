@@ -5,6 +5,7 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_pve_guest_action,
+    check_pve_notes_set,
     check_pve_snapshot_action,
     check_stack_apply,
     check_unit_restart,
@@ -260,3 +261,44 @@ def test_pve_snapshot_action_policy() -> None:
         check_pve_snapshot_action(mk("operational"), 101, "rollback", "-bad", confirm=True)
     with pytest.raises(PolicyError, match="Unsupported"):
         check_pve_snapshot_action(mk("operational"), 101, "prune", "agent-pre", confirm=True)
+
+
+def test_redact_preserves_trailing_newline() -> None:
+    clean = "# VM 101\n- OS: Debian 12\n- API_KEY=[REDACTED]\n"
+    assert redact_secrets(clean) == clean
+
+
+def test_pve_notes_set_policy() -> None:
+    def mk(tier):
+        return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
+
+    clean = "# VM 101\n- Role: app\n- DB_PASSWORD=[REDACTED]\n"
+    check_pve_notes_set(mk("operational"), 101, clean, confirm=False)
+    check_pve_notes_set(mk("operational"), 101, "a" * 16_384, confirm=False)
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_notes_set(mk("critical"), 101, clean, confirm=False)
+    check_pve_notes_set(mk("critical"), 101, clean, confirm=True)
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_pve_notes_set(mk("sensitive"), 101, clean, confirm=True)
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        check_pve_notes_set(mk("operational"), 999, clean, confirm=True)
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        check_pve_notes_set(mk("operational"), 5, clean, confirm=True)
+    with pytest.raises(PolicyError, match="NUL"):
+        check_pve_notes_set(mk("operational"), 101, "hi\x00there", confirm=True)
+    with pytest.raises(PolicyError, match="16384-byte limit"):
+        check_pve_notes_set(mk("operational"), 101, "a" * 16_385, confirm=True)
+    # Multi-byte UTF-8: 8193 chars = 16386 bytes > 16384.
+    with pytest.raises(PolicyError, match="16384-byte limit"):
+        check_pve_notes_set(mk("operational"), 101, "é" * 8193, confirm=True)
+
+    for leaked in (
+        "DB_PASSWORD=hunter2\n",
+        "postgres://admin:hunter2@db:5432/app",
+        "ghp_" + "a" * 36,
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----",
+    ):
+        with pytest.raises(PolicyError, match="secrets"):
+            check_pve_notes_set(mk("operational"), 101, leaked, confirm=True)

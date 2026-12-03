@@ -27,12 +27,14 @@
 | `unit_status(host, unit)` | `unit-status <unit>` | All tiers | `systemctl status -n 0`; requires `unit in allowed_units`. |
 | `pve_status(host)` | `pve-status` | All tiers | Read-only `qm list`, `pct list`, `pvesm status`, `zpool status -x`; each missing binary is skipped with a notice. |
 | `pve_snapshot_list(host, vmid)` | `pve-snapshot-list <vmid>` | All tiers | Read-only `qm listsnapshot` / `pct listsnapshot`; `vmid` validated `100..999999999`. |
+| `pve_notes_get(host, vmid)` | `pve-notes-get <vmid>` | All tiers | Read-only; extracts ONLY the `description:` line from `qm/pct config`, URL-decodes in Python, then redacts and truncates. |
 | `host_network(host, include_firewall)` | `network-status [firewall]` | All tiers | Read-only `ss -tulpn`, `ufw status`, `fail2ban-client status`; `include_firewall=True` adds `nft list ruleset` / `iptables -S` (capped at 200 lines); each missing binary is skipped with a notice. |
 | `stack_logs(host, stack, lines)` | `stack-logs <stack> <lines>` | All tiers | `lines` clamped `1..500`; requires `stack in allowed_stacks`. |
 | `stack_plan(host, stack)` | `stack-plan <stack>` | All tiers | Runs `git status -sb`, `docker compose config --quiet`, `docker compose ps`. |
 | `stack_apply(host, stack, action, confirm)` | `stack-apply <stack> <action>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("pull", "up", "restart", "pull-up")`; `pull-up` = `config --quiet` → `pull` → `up -d` (aborts on first failure). Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 | `pve_guest_action(host, vmid, action, confirm)` | `pve-guest <vmid> <action>` | `operational` (`start` direct; `stop`/`reboot` need `confirm=True`) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("start", "stop", "reboot")`; `vmid` 100..999999999 in `allowed_vmids` AND remote `/etc/infra-agent-ctl/vmids.conf` (missing file denies). Blocked if `mode` == `readonly`. |
 | `pve_snapshot_action(host, vmid, action, name, confirm)` | `pve-snapshot <vmid> <action> <name>` | `operational` (`create` direct; `rollback`/`delete` need `confirm=True`) / `critical` (`confirm=True`) / `sensitive` (denied) | `action` in `("create", "rollback", "delete")`; `name` matches `^[a-zA-Z][a-zA-Z0-9_-]{1,39}$`; `create`/`delete` require `agent-` prefix on both sides; `vmid` in `allowed_vmids` AND remote `vmids.conf`. Blocked if `mode` == `readonly`. |
+| `pve_notes_set(host, vmid, notes, confirm)` | `pve-notes-set <vmid>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Markdown piped over SSH `stdin` (capped at `16384` UTF-8 bytes on both sides; NUL bytes rejected); fails closed if `redact_secrets(notes) != notes`; `vmid` in `allowed_vmids` AND remote `vmids.conf`. Blocked if `mode` == `readonly`. |
 | `docker_prune(host, confirm)` | `docker-prune` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Only `docker image prune -f` + `docker builder prune -f` (dangling images, build cache); no `-a`, volumes, or args. Blocked if `mode` == `readonly`. |
 | `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 
@@ -42,6 +44,7 @@
 - **Output Guardrails:** All remote output passes through `redact_secrets()` before `_truncate()` (log tools keep the tail, others the head; `INFRA_AGENT_MAX_OUTPUT_CHARS`, default `32000`).
 - **VMID Bounds:** `100..999999999` MUST match in `policy.py` (`_VMID_MIN`/`_VMID_MAX`) and `remote/infra-agent-ctl` (`validate_vmid`).
 - **Snapshot Name Regex & Namespace:** `^[a-zA-Z][a-zA-Z0-9_-]{1,39}$` MUST match in `policy.py` (`_SNAPSHOT_NAME_RE`) and `remote/infra-agent-ctl` (`validate_snapshot_name`); `create` and `delete` MUST enforce the `agent-` prefix on both sides.
+- **VM Notes Payload Cap & Transport:** `16384` UTF-8 bytes MUST match in `policy.py` (`_PVE_NOTES_MAX_BYTES`) and `remote/infra-agent-ctl` (`PVE_NOTES_MAX_BYTES`). Notes travel over `stdin` (`$SSH_ORIGINAL_COMMAND` remains strictly tokenized) and `policy.py` fails closed when `redact_secrets(notes) != notes`.
 - **SSH Hardening:** `_run_remote` enforces `-T`, `ConnectTimeout=5`, `BatchMode=yes`, `ClearAllForwardings=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=2`, and `60s` asyncio timeout.
 
 ---

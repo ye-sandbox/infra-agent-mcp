@@ -34,8 +34,10 @@ class FakeProc:
     def __init__(self, out=b"", err=b"", rc=0, hang=False):
         self._out, self._err, self.returncode, self._hang = out, err, rc, hang
         self.killed = False
+        self.stdin_received = None
 
-    async def communicate(self):
+    async def communicate(self, input=None):
+        self.stdin_received = input
         if self._hang:
             await asyncio.sleep(10)
         return self._out, self._err
@@ -52,10 +54,11 @@ def ssh(monkeypatch, tmp_path):
     cfg = tmp_path / "hosts.yaml"
     cfg.write_text(HOSTS)
     monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
-    state = {"proc": FakeProc(b"ok"), "calls": []}
+    state = {"proc": FakeProc(b"ok"), "calls": [], "stdin_modes": []}
 
     async def fake_exec(*cmd, **kwargs):
         state["calls"].append(list(cmd))
+        state["stdin_modes"].append(kwargs.get("stdin"))
         if isinstance(state["proc"], Exception):
             raise state["proc"]
         return state["proc"]
@@ -181,11 +184,15 @@ def test_annotations_and_instructions() -> None:
     tools = {t.name: t for t in run(server.mcp.list_tools())}
     read_only = (
         "list_hosts", "host_vitals", "service_triage", "service_logs",
-        "unit_status", "stack_logs", "stack_plan", "pve_status", "pve_snapshot_list", "host_network",
+        "unit_status", "stack_logs", "stack_plan", "pve_status",
+        "pve_snapshot_list", "pve_notes_get", "host_network",
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
-    for name in ("stack_apply", "unit_restart", "pve_guest_action", "pve_snapshot_action", "docker_prune"):
+    for name in (
+        "stack_apply", "unit_restart", "pve_guest_action",
+        "pve_snapshot_action", "pve_notes_set", "docker_prune",
+    ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
     assert "list_hosts" in server.mcp.instructions
@@ -275,3 +282,36 @@ def test_pve_snapshot_action_policy_and_command(ssh) -> None:
         run(server.pve_snapshot_action("worker", 102, "create", "agent-pre", confirm=True))
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.pve_snapshot_action("vault", 101, "create", "agent-pre", confirm=True))
+
+
+def test_pve_notes_get_decodes_and_redacts(ssh) -> None:
+    ssh["proc"] = FakeProc(b"# VM 101%0ADB_PASSWORD%3Dhunter2%0ARole%3A%20app\n")
+    out = run(server.pve_notes_get("worker", 101))
+    assert ssh["calls"][-1][-1] == "pve-notes-get 101"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.DEVNULL
+    assert out == "# VM 101\nDB_PASSWORD=[REDACTED]\nRole: app"
+    assert "hunter2" not in out
+    # Read-only: allowed on sensitive hosts.
+    run(server.pve_notes_get("vault", 101))
+    assert ssh["calls"][-1][-1] == "pve-notes-get 101"
+    with pytest.raises(PolicyError, match="Invalid vmid"):
+        run(server.pve_notes_get("worker", 5))
+
+
+def test_pve_notes_set_stdin_and_policy(ssh) -> None:
+    notes = "# VM 101\n- OS: Debian 12\n"
+    run(server.pve_notes_set("worker", 101, notes))
+    assert ssh["calls"][-1][-1] == "pve-notes-set 101"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == notes.encode("utf-8")
+
+    before = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="secrets"):
+        run(server.pve_notes_set("worker", 101, "DB_PASSWORD=hunter2"))
+    with pytest.raises(PolicyError, match="16384"):
+        run(server.pve_notes_set("worker", 101, "x" * 16_385))
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        run(server.pve_notes_set("worker", 102, notes))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.pve_notes_set("vault", 101, notes, confirm=True))
+    assert len(ssh["calls"]) == before

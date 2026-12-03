@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -15,6 +16,7 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_pve_guest_action,
+    check_pve_notes_set,
     check_pve_snapshot_action,
     check_stack_apply,
     check_unit_restart,
@@ -77,7 +79,12 @@ def _get_host(host_name: str) -> HostConfig:
     return hosts[host_name]
 
 
-async def _run_remote(host: HostConfig, remote_cmd: str, keep_tail: bool = False) -> str:
+async def _run_remote(
+    host: HostConfig,
+    remote_cmd: str,
+    keep_tail: bool = False,
+    stdin_data: str | None = None,
+) -> str:
     cmd = [
         "ssh",
         "-T",
@@ -94,10 +101,11 @@ async def _run_remote(host: HostConfig, remote_cmd: str, keep_tail: bool = False
         host.ssh_host,
         remote_cmd,
     ]
+    stdin_arg = asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=stdin_arg,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -106,9 +114,12 @@ async def _run_remote(host: HostConfig, remote_cmd: str, keep_tail: bool = False
             "'ssh' executable not found on the MCP server host; install openssh-client."
         ) from exc
     try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(), timeout=_SSH_TIMEOUT_S
+        comm = (
+            proc.communicate(stdin_data.encode("utf-8"))
+            if stdin_data is not None
+            else proc.communicate()
         )
+        out_b, err_b = await asyncio.wait_for(comm, timeout=_SSH_TIMEOUT_S)
     except TimeoutError as exc:
         proc.kill()
         await proc.wait()
@@ -185,6 +196,17 @@ async def pve_snapshot_list(host: str, vmid: int) -> str:
     cfg = _get_host(host)
     validate_vmid(vmid)
     return await _run_remote(cfg, f"pve-snapshot-list {vmid}")
+
+
+@mcp.tool(annotations=_READ)
+async def pve_notes_get(host: str, vmid: int) -> str:
+    """Read Proxmox guest notes (`description` from `qm/pct config`), URL-decoded and redacted."""
+    cfg = _get_host(host)
+    validate_vmid(vmid)
+    raw = await _run_remote(cfg, f"pve-notes-get {vmid}")
+    # INVARIANT: Proxmox stores description percent-encoded (e.g. %0A, %3D);
+    # decode before redacting so encoded key=value secrets are still masked.
+    return _truncate(redact_secrets(unquote(raw.rstrip("\r\n"))))
 
 
 @mcp.tool(annotations=_READ)
@@ -313,6 +335,22 @@ async def pve_snapshot_action(
     cfg = _get_host(host)
     check_pve_snapshot_action(cfg, vmid, action, name, confirm)
     return await _run_remote(cfg, f"pve-snapshot {vmid} {action} {name}")
+
+
+@mcp.tool(annotations=_WRITE)
+async def pve_notes_set(
+    host: str,
+    vmid: int,
+    notes: str,
+    confirm: bool = False,
+) -> str:
+    """Write Markdown notes to an allowlisted Proxmox guest (allowed_vmids) over SSH stdin.
+
+    Capped at 16384 UTF-8 bytes; fails closed on detected secrets; critical hosts need confirm=True.
+    """
+    cfg = _get_host(host)
+    check_pve_notes_set(cfg, vmid, notes, confirm)
+    return await _run_remote(cfg, f"pve-notes-set {vmid}", stdin_data=notes)
 
 
 def main() -> None:

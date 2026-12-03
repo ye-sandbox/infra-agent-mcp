@@ -25,8 +25,10 @@ _TOKEN_RES = (
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
 )
+# INVARIANT: leading negative lookbehind anchors each match attempt to a token boundary,
+# preventing O(n^2) backtracking on long lines (e.g. 16 KB notes or base64 blobs).
 _KEY_VALUE_RE = re.compile(
-    r"(?i)([\w.\-\"']*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|pwd|auth|credential|bearer|cookie)"
+    r"(?i)(?<![\w.\-\"'])([\w.\-\"']*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|pwd|auth|credential|bearer|cookie)"
     r"[\w.\-\"']*\s*[:=]\s*)(?!\[REDACTED\])\S.*"
 )
 
@@ -38,6 +40,9 @@ _VMID_MAX = 999_999_999
 # matches Proxmox CONFIGID_RE (starts with letter, 2..40 chars of [a-zA-Z0-9_-], no leading '-').
 _SNAPSHOT_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
 _SNAPSHOT_AGENT_PREFIX = "agent-"
+
+# INVARIANT: byte cap must stay identical to PVE_NOTES_MAX_BYTES in remote/infra-agent-ctl.
+_PVE_NOTES_MAX_BYTES = 16_384
 
 
 class PolicyError(ValueError):
@@ -255,12 +260,44 @@ def check_pve_snapshot_action(
         )
 
 
+def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) -> None:
+    """Enforce per-tier policy, byte cap, and fail-closed secret check for Proxmox VM notes."""
+    validate_vmid(vmid)
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': VM notes mutations are disabled."
+        )
+    if vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+        raise PolicyError(
+            f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
+        )
+    if "\x00" in notes:
+        raise PolicyError("Notes payload must not contain NUL bytes.")
+    encoded_len = len(notes.encode("utf-8"))
+    if encoded_len > _PVE_NOTES_MAX_BYTES:
+        raise PolicyError(
+            f"Notes payload is {encoded_len} bytes, exceeding the {_PVE_NOTES_MAX_BYTES}-byte limit."
+        )
+    # INVARIANT: never publish secrets/credentials into Proxmox VM notes; fail closed if
+    # redaction would modify the payload.
+    if redact_secrets(notes) != notes:
+        raise PolicyError(
+            "Notes payload appears to contain secrets or credentials; scrub before writing to Proxmox."
+        )
+    if host.tier == "critical" and not confirm:
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing pve_notes_get."
+        )
+
+
 def redact_secrets(text: str) -> str:
     """Mask credentials while keeping key names so agents retain debugging context."""
     text = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     text = _URL_CREDS_RE.sub(r"\1[REDACTED]@", text)
     for pattern in _TOKEN_RES:
         text = pattern.sub("[REDACTED_TOKEN]", text)
-    return "\n".join(
-        _KEY_VALUE_RE.sub(r"\1[REDACTED]", line) for line in text.splitlines()
+    # INVARIANT: keepends=True preserves original line endings so redact_secrets(clean) == clean.
+    return "".join(
+        _KEY_VALUE_RE.sub(r"\1[REDACTED]", line) for line in text.splitlines(keepends=True)
     )

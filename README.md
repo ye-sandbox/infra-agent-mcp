@@ -76,7 +76,7 @@ command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwa
 
 `--readonly` also writes `/etc/infra-agent-ctl/mode` (see step 3).
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart`, `docker-prune`, `pve-guest`, and `pve-snapshot`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -111,7 +111,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `allowed_containers` | List of Docker containers permitted for `service_logs` (`[]` = any container; `list_hosts` reports this as `containers_scope: "any"`) | `[]` |
 | `role` | Optional free-text label shown in `list_hosts` (informational, not used by policy) | `""` |
 | `tags` | Optional list of labels shown in `list_hosts` (informational, not used by policy) | `[]` |
-| `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action` and `pve_snapshot_action`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
+| `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action`, `pve_snapshot_action`, and `pve_notes_set`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
 
 ### Tier Policy Matrix
@@ -153,6 +153,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
 | `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
+| `pve_notes_get` | Read-only | `host: str`, `vmid: int` | `pve-notes-get` |
 | `host_network` | Read-only | `host: str`, `include_firewall=False` | `network-status [firewall]` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
@@ -161,6 +162,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
+| `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 
 ## Development

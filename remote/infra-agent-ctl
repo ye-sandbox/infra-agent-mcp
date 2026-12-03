@@ -8,6 +8,8 @@ AUDIT_TAG="infra-agent-ctl"
 STACKS_CONFIG="/etc/infra-agent-ctl/stacks.conf"
 MODE_FILE="/etc/infra-agent-ctl/mode"
 VMIDS_CONFIG="/etc/infra-agent-ctl/vmids.conf"
+# INVARIANT: byte cap must stay identical to _PVE_NOTES_MAX_BYTES in policy.py.
+PVE_NOTES_MAX_BYTES=16384
 
 log_audit() {
     logger -t "$AUDIT_TAG" "user=${USER:-unknown} client=${SSH_CLIENT:-local} cmd=$*"
@@ -246,6 +248,46 @@ case "$subcmd" in
         guest_tool=$(detect_pve_guest "$vmid")
         "$guest_tool" "$pve_verb" "$vmid" "$snap"
         "$guest_tool" listsnapshot "$vmid" || true
+        ;;
+
+    pve-notes-get)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: pve-notes-get <vmid>"
+        vmid="${args[1]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        guest_tool=$(detect_pve_guest "$vmid")
+        # INVARIANT: emit ONLY the description line (never full guest config) and consume all
+        # lines in awk so set -o pipefail cannot trip on SIGPIPE from early exit.
+        "$guest_tool" config "$vmid" | awk '!found && /^description:[[:space:]]*/ { sub(/^description:[[:space:]]*/, ""); print; found=1 }'
+        ;;
+
+    pve-notes-set)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: pve-notes-set <vmid>"
+        require_writable
+        vmid="${args[1]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        require_vmid_allowed "$vmid"
+        # INVARIANT: notes travel via stdin (not SSH_ORIGINAL_COMMAND) and are capped at
+        # PVE_NOTES_MAX_BYTES (+1 read bound prevents unbounded stdin buffering).
+        tmp_notes=$(mktemp)
+        trap 'rm -f "$tmp_notes"' EXIT
+        head -c $((PVE_NOTES_MAX_BYTES + 1)) > "$tmp_notes"
+        notes_bytes=$(wc -c < "$tmp_notes" | tr -d '[:space:]')
+        if (( notes_bytes > PVE_NOTES_MAX_BYTES )); then
+            fail "notes payload exceeds ${PVE_NOTES_MAX_BYTES} bytes"
+        fi
+        non_nul_bytes=$(tr -d '\0' < "$tmp_notes" | wc -c | tr -d '[:space:]')
+        if (( non_nul_bytes != notes_bytes )); then
+            fail "notes payload must not contain NUL bytes"
+        fi
+        notes=$(cat "$tmp_notes"; printf x)
+        notes="${notes%x}"
+        guest_tool=$(detect_pve_guest "$vmid")
+        # INVARIANT: use --description=<val> so leading '-' (e.g. Markdown lists) cannot be
+        # parsed as CLI flags by qm/pct Getopt::Long.
+        "$guest_tool" set "$vmid" "--description=${notes}"
+        echo "notes updated for vmid ${vmid} (${notes_bytes} bytes)"
         ;;
 
     docker-logs)

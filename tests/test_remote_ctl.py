@@ -266,6 +266,14 @@ echo "$(basename "$0") $*" >> "$FAKE_LOG"
 # 'status <vmid>' succeeds only for the vmid this tool "owns"; other verbs always succeed.
 if [[ "$1" == status ]]; then
     [[ "$2" == "$OWNED_VMID" ]]
+elif [[ "$1" == config ]]; then
+    printf '%s\n' "cores: 2" "memory: 4096" "net0: virtio=AA:BB:CC:DD:EE:FF"
+    if [[ -n "${FAKE_PVE_DESC:-}" ]]; then
+        printf 'description: %s\n' "$FAKE_PVE_DESC"
+    fi
+    printf '%s\n' "scsi0: local-lvm:vm-101-disk-0"
+elif [[ "$1" == set && -n "${FAKE_SET_ARG_FILE:-}" ]]; then
+    printf '%s' "$3" > "$FAKE_SET_ARG_FILE"
 fi
 """
 
@@ -280,15 +288,31 @@ def pve_env(env):
     return env
 
 
-def call_pve(env, command, **owned):
+def call_pve(env, command, stdin_bytes=None, extra_env=None, **owned):
     e = {
         "PATH": f"{env['bin']}:/usr/bin:/bin",
         "FAKE_LOG": str(env["log"]),
         "USER": "tester",
         "SSH_ORIGINAL_COMMAND": command,
         **{f"OWNED_{k.upper()}": v for k, v in owned.items()},
+        **(extra_env or {}),
     }
-    r = subprocess.run([BASH, str(env["script"])], env=e, capture_output=True, text=True, check=False)
+    if stdin_bytes is not None:
+        r = subprocess.run(
+            [BASH, str(env["script"])],
+            env=e,
+            input=stdin_bytes,
+            capture_output=True,
+            check=False,
+        )
+        r = subprocess.CompletedProcess(
+            r.args,
+            r.returncode,
+            r.stdout.decode("utf-8", errors="replace"),
+            r.stderr.decode("utf-8", errors="replace"),
+        )
+    else:
+        r = subprocess.run([BASH, str(env["script"])], env=e, capture_output=True, text=True, check=False)
     return r, env["log"].read_text()
 
 
@@ -402,3 +426,69 @@ def test_pve_snapshot_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> Non
     (pve_env["conf"] / "vmids.conf").unlink()
     r, _ = call_pve(pve_env, "pve-snapshot 101 create agent-pre", qm="101")
     assert r.returncode != 0 and "vmids config not found" in r.stderr
+
+
+def test_pve_notes_get_extracts_only_description(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r, log = call_pve(
+        pve_env,
+        "pve-notes-get 101",
+        extra_env={"FAKE_PVE_DESC": "# VM 101%0ARole%3A app"},
+        qm="101",
+    )
+    assert r.returncode == 0
+    assert r.stdout == "# VM 101%0ARole%3A app\n"
+    for leaked in ("cores:", "memory:", "net0:", "scsi0:"):
+        assert leaked not in r.stdout
+    assert "qm config 101" in log
+
+    # Missing description line returns empty output with exit 0.
+    r_empty, log_ct = call_pve(pve_env, "pve-notes-get 102", pct="102")
+    assert r_empty.returncode == 0 and r_empty.stdout == "" and "pct config 102" in log_ct
+
+    r_bad, _ = call_pve(pve_env, "pve-notes-get 5", qm="101")
+    assert r_bad.returncode != 0 and "invalid vmid" in r_bad.stderr
+    r_missing, _ = call_pve(pve_env, "pve-notes-get 999", qm="101")
+    assert r_missing.returncode != 0 and "no VM or container" in r_missing.stderr
+
+
+def test_pve_notes_set_stdin_and_guardrails(pve_env, tmp_path) -> None:
+    captured = tmp_path / "desc.txt"
+    payload = "- leading dash\n`backtick` $(echo injected)\n# VM 101\n"
+    r, log = call_pve(
+        pve_env,
+        "pve-notes-set 101",
+        stdin_bytes=payload.encode("utf-8"),
+        extra_env={"FAKE_SET_ARG_FILE": str(captured)},
+        qm="101",
+    )
+    assert r.returncode == 0
+    assert "qm set 101 --description=" in log
+    assert captured.read_text() == f"--description={payload}"
+
+    # LXC support and exact 16384-byte payload succeeds.
+    exact = b"a" * 16384
+    r_ct, log_ct = call_pve(pve_env, "pve-notes-set 102", stdin_bytes=exact, pct="102")
+    assert r_ct.returncode == 0 and "pct set 102 --description=" in log_ct
+
+    # Over 16384 bytes is rejected.
+    r_big, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"a" * 16385, qm="101")
+    assert r_big.returncode != 0 and "exceeds 16384 bytes" in r_big.stderr
+
+    # NUL byte is rejected.
+    r_nul, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"hi\x00there", qm="101")
+    assert r_nul.returncode != 0 and "NUL bytes" in r_nul.stderr
+
+    # Allowlist, readonly, missing vmids.conf, and usage checks.
+    r_unlisted, _ = call_pve(pve_env, "pve-notes-set 999", stdin_bytes=b"ok", qm="999")
+    assert r_unlisted.returncode != 0 and "not in allowlist" in r_unlisted.stderr
+    r_usage, _ = call_pve(pve_env, "pve-notes-set 101 extra", stdin_bytes=b"ok", qm="101")
+    assert r_usage.returncode != 0 and "usage" in r_usage.stderr
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"ok", qm="101")
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+    (pve_env["conf"] / "mode").unlink()
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r_noconf, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"ok", qm="101")
+    assert r_noconf.returncode != 0 and "vmids config not found" in r_noconf.stderr
