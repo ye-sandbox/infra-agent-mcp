@@ -7,7 +7,13 @@
 
 ## Active Task
 
-*(none — backlog empty)*
+### `[10.1]` Extend `stack_apply` with `build`, `up-build`, `deploy`, and guarded `down`
+
+- [ ] Extend `check_stack_apply()` in `src/infra_agent_mcp/policy.py` to accept `build`, `up-build`, `deploy`, and `down` (alongside `pull`, `up`, `restart`, `pull-up`): refuse `sensitive`, require `confirm=True` on `critical`, and always require `confirm=True` for `down` on all non-`sensitive` tiers.
+- [ ] Extend `_run_remote()` in `src/infra_agent_mcp/server.py` with an optional `timeout_s` parameter (default `60`, using `180` for `build`/`up-build`/`deploy`), and update `stack_apply` `Literal` type/docstring to support the new actions.
+- [ ] Implement `build` (`docker compose config --quiet` -> `docker compose build`), `up-build` (`config --quiet` -> `up -d --build` -> `ps`), `deploy` (`git pull --ff-only` with optional `/etc/infra-agent-ctl/git_deploy_key` via `GIT_SSH_COMMAND` -> `config --quiet` -> `up -d --build` -> `ps`), and `down` (`docker compose down`, never `-v`/`--volumes`/`--rmi`) in `remote/infra-agent-ctl`.
+- [ ] Add unit and mocked integration tests in `tests/test_policy.py`, `tests/test_server.py`, and `tests/test_remote_ctl.py` covering new actions, `down` `confirm=True` gate and no-`-v` invariant, `deploy` `--ff-only` + optional deploy key, `sensitive`/`readonly` denials, and extended timeout wiring.
+- [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh`, `git diff --check`) and create an atomic Conventional Commit.
 
 ---
 
@@ -43,7 +49,9 @@
 
 ## Backlog (Upcoming, in priority order)
 
-*(empty)*
+- `[10.2]` Add named stack roots (`/etc/infra-agent-ctl/roots.conf` + `allowed_stack_roots` / `allowed_repo_prefixes` in `hosts.yaml` and `policy.py`) and `stack_bootstrap` (`git` clone with `repos.conf` prefix allowlist + `compose` over `stdin` with fail-closed secret check, `docker compose config --quiet` gate, rollback cleanup on failure, and `.env.example` check)
+- `[10.3]` Update `deploy/install-remote.sh` (`--roots`, `--repos`, `--deploy-key`), `hosts.example.yaml`, `README.md`, `README.pt-br.md`, `.agent/NOTES.md`, and `docs/adr/decisions.md` for managed stack roots and `stack_bootstrap`
+- `[10.4]` Create `.agent/skills/project-deploy/SKILL.md` (and register in `AGENTS.md` / READMEs) for lightweight agents to safely deploy and verify new projects onto target VMs using `infra-agent-mcp`
 
 ---
 
