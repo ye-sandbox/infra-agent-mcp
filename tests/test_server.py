@@ -407,3 +407,44 @@ def test_stack_bootstrap_git_and_compose(ssh, monkeypatch) -> None:
     with pytest.raises(PolicyError, match="secrets"):
         run(server.stack_bootstrap("worker", "apps", "myapp2", "compose", compose_yaml="DB_PASSWORD=hunter2"))
     assert len(ssh["calls"]) == before
+
+
+def test_stack_updates_offline_registry_and_policy(ssh, monkeypatch, tmp_path) -> None:
+    timeouts = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro, *args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return await orig_wait_for(coro, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+
+    run(server.stack_updates("worker"))
+    assert ssh["calls"][-1][-1] == "stack-updates offline app"
+    assert timeouts[-1] == 60
+
+    run(server.stack_updates("worker", check_registry=True))
+    assert ssh["calls"][-1][-1] == "stack-updates registry app"
+    assert timeouts[-1] == 180
+
+    # Read-only: allowed on sensitive hosts as well.
+    run(server.stack_updates("vault"))
+    assert ssh["calls"][-1][-1] == "stack-updates offline vw"
+
+    # Empty allowed_stacks fails closed without invoking SSH.
+    cfg_empty = tmp_path / "hosts_empty.yaml"
+    cfg_empty.write_text("hosts:\n  empty:\n    ssh_host: empty-ssh\n    tier: operational\n")
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg_empty)
+    before = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="No allowed_stacks"):
+        run(server.stack_updates("empty"))
+
+    # Invalid stack identifier in allowed_stacks fails closed.
+    cfg_bad = tmp_path / "hosts_bad.yaml"
+    cfg_bad.write_text(
+        "hosts:\n  bad:\n    ssh_host: bad-ssh\n    tier: operational\n    allowed_stacks: ['-bad']\n"
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg_bad)
+    with pytest.raises(PolicyError, match="Invalid stack"):
+        run(server.stack_updates("bad"))
+    assert len(ssh["calls"]) == before

@@ -108,7 +108,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 |---|---|---|
 | `ssh_host` | SSH host alias from `~/.ssh/config` (`BatchMode=yes` required) | *(required)* |
 | `tier` | Risk tier: `operational`, `critical`, or `sensitive` | `sensitive` |
-| `allowed_stacks` | List of Compose stack names permitted for `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
+| `allowed_stacks` | List of Compose stack names permitted for `stack_plan`, `stack_updates`, `stack_logs`, `stack_apply` | `[]` |
 | `allowed_stack_roots` | List of named stack parent roots permitted for `stack_bootstrap`; must also exist in remote `/etc/infra-agent-ctl/roots.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `allowed_repo_prefixes` | List of Git URL prefixes permitted for `stack_bootstrap(source="git")`; must also match remote `/etc/infra-agent-ctl/repos.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `allowed_units` | List of systemd units permitted for `service_logs` (`source="journal"`) and `unit_status` | `[]` |
@@ -162,6 +162,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
+| `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (compact TSV drift/sync table across `allowed_stacks`; `180s` timeout if `check_registry=True`) |
 | `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` timeout for build/deploy; `down` never drops volumes and always requires `confirm=True`) |
 | `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False` | `stack-bootstrap` (`180s` timeout; clones repo or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf`, rolls back on failure) |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |

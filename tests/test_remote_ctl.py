@@ -718,3 +718,154 @@ def test_stack_bootstrap_allowlists_and_readonly(env, tmp_path) -> None:
     (env["conf"] / "mode").write_text("readonly\n")
     r_ro, _ = _call_bootstrap(env, "stack-bootstrap apps myapp compose", stdin_bytes=compose)
     assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+
+
+def _setup_updates_env(env, tmp_path):
+    stacks_root = tmp_path / "stacks"
+    for name in ("synced", "behind", "dirty", "nogit", "recreate"):
+        d = stacks_root / name
+        d.mkdir(parents=True, exist_ok=True)
+        if name != "nogit":
+            (d / ".git").mkdir()
+
+    (env["conf"] / "stacks.conf").write_text(
+        "\n".join(
+            f"{n}={stacks_root / n}" for n in ("synced", "behind", "dirty", "nogit", "recreate")
+        )
+        + "\n"
+    )
+
+    fake_git = """#!/usr/bin/env bash
+echo "git $*" >> "$FAKE_LOG"
+stack=$(basename "$PWD")
+if [[ "$1" == "status" ]]; then
+    [[ "$stack" == "dirty" ]] && echo " M docker-compose.yml"
+    exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--short" ]]; then
+    echo "abc1234"
+    exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--abbrev-ref" ]]; then
+    echo "main"
+    exit 0
+fi
+if [[ "$1" == "ls-remote" ]]; then
+    if [[ "${FAKE_LS_REMOTE_FAIL:-0}" == "1" ]]; then
+        exit 128
+    fi
+    if [[ "$stack" == "behind" ]]; then
+        echo "def5678999999999999999999999999999999999\trefs/heads/main"
+    else
+        echo "abc1234999999999999999999999999999999999\trefs/heads/main"
+    fi
+    exit 0
+fi
+"""
+    git_bin = env["bin"] / "git"
+    git_bin.write_text(fake_git)
+    git_bin.chmod(0o755)
+
+    fake_docker = """#!/usr/bin/env bash
+echo "docker $*" >> "$FAKE_LOG"
+stack=$(basename "$PWD")
+if [[ "$1" == "compose" && "$2" == "ps" && "$3" == "-a" ]]; then
+    if [[ "$stack" == "recreate" ]]; then
+        echo "running"
+    elif [[ "${FAKE_DEGRADED:-0}" == "1" ]]; then
+        echo "running"
+        echo "exited"
+    else
+        echo "running"
+        echo "running"
+    fi
+    exit 0
+fi
+if [[ "$1" == "compose" && "$2" == "ps" && "$3" == "-q" ]]; then
+    echo "cid1"
+    exit 0
+fi
+if [[ "$1" == "inspect" ]]; then
+    if [[ "$*" == *"{{.Image}}"* ]]; then
+        echo "sha256:old"
+    else
+        echo "nginx:alpine"
+    fi
+    exit 0
+fi
+if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+    if [[ "$stack" == "recreate" ]]; then
+        echo "sha256:new"
+    else
+        echo "sha256:old"
+    fi
+    exit 0
+fi
+if [[ "$1" == "compose" && "$2" == "pull" && "$3" == "--dry-run" ]]; then
+    if [[ "${FAKE_REGISTRY_ERR:-0}" == "1" ]]; then
+        echo "error pulling" >&2
+        exit 1
+    fi
+    if [[ "${FAKE_UPDATE_AVAILABLE:-0}" == "1" ]]; then
+        echo "Would pull web"
+    fi
+    exit 0
+fi
+"""
+    docker_bin = env["bin"] / "docker"
+    docker_bin.write_text(fake_docker)
+    docker_bin.chmod(0o755)
+
+
+def test_stack_updates_offline_and_readonly(env, tmp_path) -> None:
+    _setup_updates_env(env, tmp_path)
+    (env["conf"] / "mode").write_text("readonly\n")
+    (env["conf"] / "git_deploy_key").write_text("KEY")
+
+    r, log = _call_bootstrap(
+        env,
+        "stack-updates offline synced behind dirty nogit recreate",
+    )
+    assert r.returncode == 0, r.stderr
+    lines = r.stdout.strip().splitlines()
+    assert lines[0] == "STACK\tRUNNING\tGIT\tIMAGE\tSTATUS"
+    rows = {line.split("\t")[0]: line.split("\t") for line in lines[1:]}
+
+    assert rows["synced"] == ["synced", "2/2", "synced", "in-sync", "ok"]
+    assert rows["behind"] == ["behind", "2/2", "behind(abc1234->def5678)", "in-sync", "update-git"]
+    assert rows["dirty"] == ["dirty", "2/2", "dirty", "in-sync", "dirty"]
+    assert rows["nogit"] == ["nogit", "2/2", "no-git", "in-sync", "ok"]
+    assert rows["recreate"] == ["recreate", "1/1", "synced", "pending-recreate", "pending-recreate"]
+    assert "docker compose pull --dry-run" not in log
+
+
+def test_stack_updates_registry_and_errors(env, tmp_path) -> None:
+    _setup_updates_env(env, tmp_path)
+
+    r_upd, log = _call_bootstrap(
+        env,
+        "stack-updates registry synced",
+        extra_env={"FAKE_UPDATE_AVAILABLE": "1"},
+    )
+    assert r_upd.returncode == 0, r_upd.stderr
+    assert "docker compose pull --dry-run" in log
+    assert r_upd.stdout.strip().splitlines()[1] == "synced\t2/2\tsynced\tupdate-available\tupdate-image"
+
+    r_err, _ = _call_bootstrap(
+        env,
+        "stack-updates registry synced",
+        extra_env={"FAKE_REGISTRY_ERR": "1"},
+    )
+    assert r_err.returncode == 0
+    assert r_err.stdout.strip().splitlines()[1] == "synced\t2/2\tsynced\tregistry-err\tregistry-err"
+
+    r_ls_err, _ = _call_bootstrap(
+        env,
+        "stack-updates offline synced",
+        extra_env={"FAKE_LS_REMOTE_FAIL": "1", "FAKE_DEGRADED": "1"},
+    )
+    assert r_ls_err.returncode == 0
+    assert r_ls_err.stdout.strip().splitlines()[1] == "synced\t1/2\tls-remote-err\tin-sync\tdegraded"
+
+    r_bad_mode, _ = _call_bootstrap(env, "stack-updates invalid synced")
+    assert r_bad_mode.returncode != 0 and "unsupported stack-updates mode" in r_bad_mode.stderr

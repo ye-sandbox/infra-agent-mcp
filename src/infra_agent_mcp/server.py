@@ -32,7 +32,7 @@ Infrastructure tools over restricted SSH. Recommended flow:
 1. list_hosts: discover hosts, tiers, and the stacks/units each one allows.
 2. host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
 3. unit_status / service_logs / stack_logs: inspect logs (output is secret-redacted and truncated).
-4. stack_plan: validate the compose config before any change.
+4. stack_updates / stack_plan: batch drift/update checks or compose config validation.
 5. stack_apply / unit_restart / docker_prune: mutate only when needed.
 
 Tiers:
@@ -279,6 +279,28 @@ async def stack_plan(host: str, stack: str) -> str:
     cfg = _get_host(host)
     _require_stack(cfg, stack)
     return await _run_remote(cfg, f"stack-plan {stack}")
+
+
+@mcp.tool(annotations=_READ)
+async def stack_updates(host: str, check_registry: bool = False) -> str:
+    """Check batch git/image drift and container sync across all allowlisted stacks on a host.
+
+    Returns a compact TSV table (STACK, RUNNING, GIT, IMAGE, STATUS).
+    - check_registry=False (default, 60s timeout): offline image comparison + git ls-remote.
+    - check_registry=True (180s timeout): also runs `docker compose pull --dry-run` per stack.
+    """
+    cfg = _get_host(host)
+    if not cfg.allowed_stacks:
+        raise PolicyError(f"No allowed_stacks configured for host '{cfg.name}'.")
+    for stack in cfg.allowed_stacks:
+        validate_identifier(stack, "stack")
+    mode = "registry" if check_registry else "offline"
+    timeout_s = _SSH_BUILD_TIMEOUT_S if check_registry else _SSH_TIMEOUT_S
+    return await _run_remote(
+        cfg,
+        f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}",
+        timeout_s=timeout_s,
+    )
 
 
 @mcp.tool(annotations=_WRITE)

@@ -329,6 +329,106 @@ case "$subcmd" in
         docker compose ps
         ;;
 
+    stack-updates)
+        [[ ${#args[@]} -ge 3 ]] || fail "usage: stack-updates <offline|registry> <stack1> [stack2 ...]"
+        mode="${args[1]}"
+        [[ "$mode" == "offline" || "$mode" == "registry" ]] || fail "unsupported stack-updates mode: $mode (use offline or registry)"
+        if [[ -f "$GIT_DEPLOY_KEY" ]]; then
+            printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
+        else
+            git_ssh_cmd="ssh -o BatchMode=yes"
+        fi
+        printf 'STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n'
+        for stack in "${args[@]:2}"; do
+            validate_ident "$stack"
+            stack_dir=$(resolve_stack_dir "$stack")
+            cd "$stack_dir"
+
+            ps_states=$(docker compose ps -a --format '{{.State}}' 2>/dev/null || true)
+            total_cnt=0
+            running_cnt=0
+            if [[ -n "$ps_states" ]]; then
+                total_cnt=$(printf '%s\n' "$ps_states" | grep -c . || true)
+                running_cnt=$(printf '%s\n' "$ps_states" | grep -cx 'running' || true)
+            fi
+            running_col="${running_cnt}/${total_cnt}"
+
+            if [[ -d "${stack_dir}/.git" ]]; then
+                git_dirty=$(git status --porcelain 2>/dev/null || true)
+                if [[ -n "$git_dirty" ]]; then
+                    git_col="dirty"
+                else
+                    local_sha=$(git rev-parse --short HEAD 2>/dev/null || true)
+                    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+                    ref="refs/heads/${branch}"
+                    [[ -z "$branch" || "$branch" == "HEAD" ]] && ref="HEAD"
+                    # INVARIANT: GIT_TERMINAL_PROMPT=0 and BatchMode=yes ensure ls-remote never hangs on auth.
+                    remote_line=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git ls-remote origin "$ref" 2>/dev/null | head -n1 || true)
+                    if [[ -z "$remote_line" || -z "$local_sha" ]]; then
+                        git_col="ls-remote-err"
+                    else
+                        remote_full="${remote_line%%[[:space:]]*}"
+                        remote_sha="${remote_full:0:${#local_sha}}"
+                        if [[ "$local_sha" == "$remote_sha" ]]; then
+                            git_col="synced"
+                        else
+                            git_col="behind(${local_sha}->${remote_sha})"
+                        fi
+                    fi
+                fi
+            else
+                git_col="no-git"
+            fi
+
+            image_col="in-sync"
+            cids=$(docker compose ps -q 2>/dev/null || true)
+            if [[ -n "$cids" ]]; then
+                while IFS= read -r cid; do
+                    [[ -z "$cid" ]] && continue
+                    running_img_id=$(docker inspect --format '{{.Image}}' "$cid" 2>/dev/null || true)
+                    cfg_img=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)
+                    if [[ -n "$running_img_id" && -n "$cfg_img" ]]; then
+                        local_img_id=$(docker image inspect --format '{{.Id}}' "$cfg_img" 2>/dev/null || true)
+                        if [[ -n "$local_img_id" && "$running_img_id" != "$local_img_id" ]]; then
+                            image_col="pending-recreate"
+                            break
+                        fi
+                    fi
+                done <<< "$cids"
+            fi
+
+            if [[ "$mode" == "registry" ]]; then
+                if pull_out=$(docker compose pull --dry-run 2>&1); then
+                    if printf '%s\n' "$pull_out" | grep -qiE 'would pull|pulling|download|newer image|update'; then
+                        image_col="update-available"
+                    fi
+                else
+                    image_col="registry-err"
+                fi
+            fi
+
+            if (( total_cnt == 0 || running_cnt < total_cnt )); then
+                status_col="degraded"
+            elif [[ "$git_col" == "dirty" ]]; then
+                status_col="dirty"
+            elif [[ "$image_col" == "pending-recreate" ]]; then
+                status_col="pending-recreate"
+            elif [[ "$git_col" == behind* ]]; then
+                status_col="update-git"
+            elif [[ "$image_col" == "update-available" ]]; then
+                status_col="update-image"
+            elif [[ "$image_col" == "registry-err" ]]; then
+                status_col="registry-err"
+            elif [[ "$git_col" == "ls-remote-err" ]]; then
+                status_col="git-err"
+            else
+                status_col="ok"
+            fi
+
+            printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$running_col" "$git_col" "$image_col" "$status_col"
+        done
+        ;;
+
     stack-logs)
         [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-logs <stack> <lines>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
