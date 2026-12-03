@@ -2,8 +2,8 @@
 # Tiers:
 #   operational: read + scoped stack_apply (up, pull, restart) on allowed stacks
 #   critical:    read + stack_plan; stack_apply requires confirm=true
-#   sensitive:   strictly read-only; stack_apply and unit_restart are always refused
-#                (restart_units and allowed_vmids are rejected on sensitive hosts)
+#   sensitive:   strictly read-only; stack_apply, stack_bootstrap, and unit_restart are always refused
+#                (restart_units, allowed_vmids, allowed_stack_roots, and allowed_repo_prefixes are rejected on sensitive hosts)
 
 hosts:
   app-worker:
@@ -13,6 +13,10 @@ hosts:
     tags: [docker, lxc]    # optional, informational only
     allowed_stacks:
       - my-app
+    allowed_stack_roots:
+      - apps                      # named roots in /etc/infra-agent-ctl/roots.conf for stack_bootstrap
+    allowed_repo_prefixes:
+      - https://github.com/my-org/  # URL prefixes allowed for stack_bootstrap(source="git")
     allowed_units:
       - docker
     allowed_containers: []  # optional; empty = any container may be inspected

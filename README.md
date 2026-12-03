@@ -49,10 +49,10 @@ uv run pytest
 
 ### Remote host setup
 
-1. Install the dispatcher and optional `stacks.conf` over SSH `stdin`:
+1. Install the dispatcher and optional allowlists/deploy key over SSH `stdin`:
 
 ```bash
-deploy/install-remote.sh admin@host stacks.conf [vmids.conf]
+deploy/install-remote.sh admin@host stacks.conf [vmids.conf] [--roots roots.conf] [--repos repos.conf] [--deploy-key deploy_key]
 ```
 
 `/etc/infra-agent-ctl/stacks.conf` maps stack identifiers to absolute Compose directories (`name=/absolute/path`, one per line):
@@ -61,6 +61,8 @@ deploy/install-remote.sh admin@host stacks.conf [vmids.conf]
 my-app=/opt/stacks/my-app
 monitoring=/opt/stacks/monitoring
 ```
+
+For `stack_bootstrap`, `--roots` pushes `/etc/infra-agent-ctl/roots.conf` (`name=/absolute/parent/dir`, one per line), `--repos` pushes `/etc/infra-agent-ctl/repos.conf` (allowed `repo_url` prefixes, one per line), and `--deploy-key` installs `/etc/infra-agent-ctl/git_deploy_key` (`0600` `root:root`) used by `stack_apply(action="deploy")` and `stack_bootstrap(source="git")`.
 
 2. Provision the dedicated `ai-agent` user, `/etc/sudoers.d/ai-agent` (from [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example), validated with `visudo -cf`) and a locked-down `~ai-agent/.ssh/authorized_keys` in one idempotent step. Pass a local public-key file; re-running replaces the key rather than appending:
 
@@ -76,7 +78,7 @@ command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwa
 
 `--readonly` also writes `/etc/infra-agent-ctl/mode` (see step 3).
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -107,6 +109,8 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `ssh_host` | SSH host alias from `~/.ssh/config` (`BatchMode=yes` required) | *(required)* |
 | `tier` | Risk tier: `operational`, `critical`, or `sensitive` | `sensitive` |
 | `allowed_stacks` | List of Compose stack names permitted for `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
+| `allowed_stack_roots` | List of named stack parent roots permitted for `stack_bootstrap`; must also exist in remote `/etc/infra-agent-ctl/roots.conf` (rejected at load on `sensitive` hosts) | `[]` |
+| `allowed_repo_prefixes` | List of Git URL prefixes permitted for `stack_bootstrap(source="git")`; must also match remote `/etc/infra-agent-ctl/repos.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `allowed_units` | List of systemd units permitted for `service_logs` (`source="journal"`) and `unit_status` | `[]` |
 | `allowed_containers` | List of Docker containers permitted for `service_logs` (`[]` = any container; `list_hosts` reports this as `containers_scope: "any"`) | `[]` |
 | `role` | Optional free-text label shown in `list_hosts` (informational, not used by policy) | `""` |
@@ -116,7 +120,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 
 ### Tier Policy Matrix
 
-| Tier | Read & Triage Tools | `stack_apply` / `unit_restart` / `docker_prune` |
+| Tier | Read & Triage Tools | `stack_apply` / `stack_bootstrap` / `unit_restart` / `docker_prune` |
 |---|---|---|
 | `operational` | Allowed | Allowed on allowlisted targets |
 | `critical` | Allowed | Allowed on allowlisted targets with `confirm=True` |
@@ -159,6 +163,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
 | `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` timeout for build/deploy; `down` never drops volumes and always requires `confirm=True`) |
+| `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False` | `stack-bootstrap` (`180s` timeout; clones repo or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf`, rolls back on failure) |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |

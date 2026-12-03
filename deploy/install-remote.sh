@@ -1,19 +1,38 @@
 #!/usr/bin/env bash
-# Installs infra-agent-ctl (and optionally stacks.conf, vmids.conf) on a remote host.
+# Installs infra-agent-ctl (and optionally stacks.conf, vmids.conf, roots.conf,
+# repos.conf, git_deploy_key) on a remote host.
 # With --setup-user it also provisions the ai-agent user, sudoers and authorized_keys.
 # Files are streamed over stdin, so no predictable paths are created in /tmp.
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 <admin-ssh-target> [stacks-conf-file] [vmids-conf-file] [--setup-user <pubkey-file>] [--readonly]" >&2
+    echo "Usage: $0 <admin-ssh-target> [stacks-conf-file] [vmids-conf-file] [--roots <roots-conf>] [--repos <repos-conf>] [--deploy-key <privkey-file>] [--setup-user <pubkey-file>] [--readonly]" >&2
     exit 1
 }
 
 POSITIONAL=()
 SETUP_KEY_FILE=""
+ROOTS_CONF=""
+REPOS_CONF=""
+DEPLOY_KEY_FILE=""
 READONLY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --roots)
+            [[ $# -ge 2 ]] || usage
+            ROOTS_CONF="$2"
+            shift 2
+            ;;
+        --repos)
+            [[ $# -ge 2 ]] || usage
+            REPOS_CONF="$2"
+            shift 2
+            ;;
+        --deploy-key)
+            [[ $# -ge 2 ]] || usage
+            DEPLOY_KEY_FILE="$2"
+            shift 2
+            ;;
         --setup-user)
             [[ $# -ge 2 ]] || usage
             SETUP_KEY_FILE="$2"
@@ -47,10 +66,32 @@ if [[ -n "$VMIDS_CONF" && ! -f "$VMIDS_CONF" ]]; then
     exit 1
 fi
 
+if [[ -n "$ROOTS_CONF" && ! -f "$ROOTS_CONF" ]]; then
+    echo "roots config not found: $ROOTS_CONF" >&2
+    exit 1
+fi
+
+if [[ -n "$REPOS_CONF" && ! -f "$REPOS_CONF" ]]; then
+    echo "repos config not found: $REPOS_CONF" >&2
+    exit 1
+fi
+
+if [[ -n "$DEPLOY_KEY_FILE" ]]; then
+    if [[ ! -f "$DEPLOY_KEY_FILE" ]]; then
+        echo "deploy key not found: $DEPLOY_KEY_FILE" >&2
+        exit 1
+    fi
+    if [[ ! -s "$DEPLOY_KEY_FILE" ]]; then
+        echo "deploy key is empty: $DEPLOY_KEY_FILE" >&2
+        exit 1
+    fi
+fi
+
 # $1 = local source, $2 = remote destination, $3 = octal mode
 push_file() {
     local src="$1" dest="$2" mode="$3"
-    ssh "$TARGET" "sudo mkdir -p /etc/infra-agent-ctl && sudo tee '$dest' >/dev/null && sudo chown root:root '$dest' && sudo chmod $mode '$dest'" < "$src"
+    # INVARIANT: install sets mode and root ownership on creation so 0600 secrets are never briefly world-readable.
+    ssh "$TARGET" "sudo mkdir -p /etc/infra-agent-ctl && sudo install -m $mode -o root -g root /dev/stdin '$dest'" < "$src"
 }
 
 # INVARIANT: the key line is embedded in an authorized_keys entry after fixed
@@ -111,6 +152,18 @@ fi
 
 if [[ -n "$VMIDS_CONF" ]]; then
     push_file "$VMIDS_CONF" /etc/infra-agent-ctl/vmids.conf 0644
+fi
+
+if [[ -n "$ROOTS_CONF" ]]; then
+    push_file "$ROOTS_CONF" /etc/infra-agent-ctl/roots.conf 0644
+fi
+
+if [[ -n "$REPOS_CONF" ]]; then
+    push_file "$REPOS_CONF" /etc/infra-agent-ctl/repos.conf 0644
+fi
+
+if [[ -n "$DEPLOY_KEY_FILE" ]]; then
+    push_file "$DEPLOY_KEY_FILE" /etc/infra-agent-ctl/git_deploy_key 0600
 fi
 
 if [[ -n "$SETUP_KEY_FILE" ]]; then
