@@ -138,7 +138,9 @@ Triggered exclusively by human instruction to tag a release:
 - Never test against live/production SSH hosts from automated tests; mock `asyncio.create_subprocess_exec` (see `tests/test_server.py`) and mock system binaries via `PATH` (see `tests/test_remote_ctl.py`).
 
 ### Skills
-Read `.agent/skills/<name>/SKILL.md` when a task matches the skill domain. (No local skills configured yet.)
+Read `.agent/skills/<name>/SKILL.md` when a task matches the skill domain:
+- `vm-onboarding` ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)): Strictly read-only SSH triage of new VMs/LXC containers, scrubbed local profile authoring (`profiles/<vm>.md`), Proxmox notes sync (`pve_notes_set`), and optional `infra-agent-ctl` bootstrap.
+- `vm-safe-ops` ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)): Snapshot-gated SSH maintenance (OS patching, CVE remediation, upgrades) using `pve_snapshot_action`, prompt-injection hygiene, smoke tests, rollback on failure, and profile sync.
 
 ### Validation Commands
 - Sync dependencies: `uv sync --extra dev`

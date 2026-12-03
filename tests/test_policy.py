@@ -302,3 +302,11 @@ def test_pve_notes_set_policy() -> None:
     ):
         with pytest.raises(PolicyError, match="secrets"):
             check_pve_notes_set(mk("operational"), 101, leaked, confirm=True)
+
+
+def test_vm_profile_template_is_notes_compatible() -> None:
+    from pathlib import Path
+
+    template = (Path(__file__).resolve().parents[1] / "profiles" / "TEMPLATE.md").read_text(encoding="utf-8")
+    host = HostConfig(name="pve", ssh_host="pve", tier="operational", allowed_vmids=(101,))
+    check_pve_notes_set(host, 101, template, confirm=False)

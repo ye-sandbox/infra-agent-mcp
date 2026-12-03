@@ -145,14 +145,22 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"`, `confirm=False` | `stack-apply` |
 | `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
 
+### Perfis de VM e Skills Operacionais
+
+- **Perfis locais de VM (`profiles/TEMPLATE.md`):** Copie [`profiles/TEMPLATE.md`](profiles/TEMPLATE.md) para `profiles/<vm>.md` (ignorado pelo Git via `profiles/*.md`) para manter um cartão operacional compacto e higienizado por VM/LXC, sincronizável com as Notas do Proxmox via `pve_notes_set`.
+- **Skill de onboarding ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)):** Guia triagem SSH estritamente somente leitura de uma nova VM -> gera `profiles/<vm>.md` sem segredos + sincroniza via `pve_notes_set` -> opcionalmente faz o bootstrap do `infra-agent-ctl` (`deploy/install-remote.sh --setup-user`) e gera trechos de `hosts.yaml`/`stacks.conf`.
+- **Skill de manutenção segura ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)):** Guia manutenção SSH protegida por snapshot (patches de SO, remediação de CVEs, upgrades) -> lê perfil -> cria snapshot `agent-<YYYYMMDD>-<slug>` -> executa com higiene contra prompt injection -> valida smoke tests -> faz rollback em falha -> atualiza perfil.
+
 ## Desenvolvimento
 
 ### Estrutura do Repositório
 
 ```text
 infra-agent-mcp/
-├── deploy/                  # Instalador remoto e template de sudoers
+├── .agent/skills/           # Skills operacionais (vm-onboarding, vm-safe-ops)
+├── deploy/                  # Instalador remoto, atualizador em lote e sudoers
 ├── docs/adr/                # Log de decisões arquiteturais
+├── profiles/                # Template de perfil de VM (profiles/*.md ignorados no Git)
 ├── remote/                  # Dispatcher bash SSH ForceCommand (infra-agent-ctl)
 ├── src/infra_agent_mcp/     # Servidor FastMCP e enforcement de políticas
 ├── tests/                   # Testes unitários e de integração com mocks

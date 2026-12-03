@@ -165,14 +165,22 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 
+### VM Profiles & Operational Skills
+
+- **Local VM profiles (`profiles/TEMPLATE.md`):** Copy [`profiles/TEMPLATE.md`](profiles/TEMPLATE.md) to `profiles/<vm>.md` (gitignored via `profiles/*.md`) to maintain a compact, scrubbed operational card for each VM/LXC that syncs directly to Proxmox Notes via `pve_notes_set`.
+- **Onboarding skill ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)):** Guides strictly read-only SSH triage of a new VM -> scrubbed `profiles/<vm>.md` + `pve_notes_set` -> optional `infra-agent-ctl` bootstrap (`deploy/install-remote.sh --setup-user`) and `hosts.yaml`/`stacks.conf` snippet generation.
+- **Safe maintenance skill ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)):** Guides snapshot-gated SSH maintenance (OS patching, CVE remediation, upgrades) -> load profile -> create `agent-<YYYYMMDD>-<slug>` snapshot -> apply with prompt-injection hygiene -> run smoke tests -> rollback on failure -> sync profile.
+
 ## Development
 
 ### Repository Layout
 
 ```text
 infra-agent-mcp/
-├── deploy/                  # Remote installer and sudoers template
+├── .agent/skills/           # Operational skills (vm-onboarding, vm-safe-ops)
+├── deploy/                  # Remote installer, batch updater, and sudoers template
 ├── docs/adr/                # Architectural decision log
+├── profiles/                # VM profile template (profiles/*.md gitignored)
 ├── remote/                  # SSH ForceCommand bash dispatcher (infra-agent-ctl)
 ├── src/infra_agent_mcp/     # FastMCP server and policy enforcement
 ├── tests/                   # Unit and mocked integration tests
