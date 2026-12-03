@@ -793,7 +793,18 @@ if [[ "$1" == "inspect" ]]; then
     fi
     exit 0
 fi
+if [[ "$1" == "compose" && "$2" == "config" && "$3" == "--images" ]]; then
+    echo "nginx:alpine"
+    exit 0
+fi
 if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+    if [[ "$*" == *"RepoDigests"* ]]; then
+        if [[ "${FAKE_LOCAL_ONLY:-0}" == "1" ]]; then
+            exit 0
+        fi
+        echo "nginx@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        exit 0
+    fi
     if [[ "$stack" == "recreate" ]]; then
         echo "sha256:new"
     else
@@ -801,13 +812,29 @@ if [[ "$1" == "image" && "$2" == "inspect" ]]; then
     fi
     exit 0
 fi
-if [[ "$1" == "compose" && "$2" == "pull" && "$3" == "--dry-run" ]]; then
+if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
     if [[ "${FAKE_REGISTRY_ERR:-0}" == "1" ]]; then
-        echo "error pulling" >&2
+        echo "error inspecting" >&2
         exit 1
     fi
     if [[ "${FAKE_UPDATE_AVAILABLE:-0}" == "1" ]]; then
-        echo "Would pull web"
+        echo "Digest: sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    else
+        echo "Digest: sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    fi
+    exit 0
+fi
+if [[ "$1" == "manifest" && "$2" == "inspect" ]]; then
+    if [[ "${FAKE_REGISTRY_ERR:-0}" == "1" ]]; then
+        echo "error inspecting manifest" >&2
+        exit 1
+    fi
+    if [[ "${FAKE_UPDATE_AVAILABLE:-0}" == "1" ]]; then
+        printf '{"Descriptor":{"digest":"sha256:%s"}}\n' \
+            "2222222222222222222222222222222222222222222222222222222222222222"
+    else
+        printf '{"Descriptor":{"digest":"sha256:%s"}}\n' \
+            "1111111111111111111111111111111111111111111111111111111111111111"
     fi
     exit 0
 fi
@@ -836,11 +863,19 @@ def test_stack_updates_offline_and_readonly(env, tmp_path) -> None:
     assert rows["dirty"] == ["dirty", "2/2", "dirty", "in-sync", "dirty"]
     assert rows["nogit"] == ["nogit", "2/2", "no-git", "in-sync", "ok"]
     assert rows["recreate"] == ["recreate", "1/1", "synced", "pending-recreate", "pending-recreate"]
-    assert "docker compose pull --dry-run" not in log
+    assert "imagetools inspect" not in log
 
 
 def test_stack_updates_registry_and_errors(env, tmp_path) -> None:
     _setup_updates_env(env, tmp_path)
+
+    r_sync, log_sync = _call_bootstrap(
+        env,
+        "stack-updates registry synced",
+    )
+    assert r_sync.returncode == 0, r_sync.stderr
+    assert "docker buildx imagetools inspect" in log_sync
+    assert r_sync.stdout.strip().splitlines()[1] == "synced\t2/2\tsynced\tin-sync\tok"
 
     r_upd, log = _call_bootstrap(
         env,
@@ -848,7 +883,7 @@ def test_stack_updates_registry_and_errors(env, tmp_path) -> None:
         extra_env={"FAKE_UPDATE_AVAILABLE": "1"},
     )
     assert r_upd.returncode == 0, r_upd.stderr
-    assert "docker compose pull --dry-run" in log
+    assert "docker buildx imagetools inspect" in log
     assert r_upd.stdout.strip().splitlines()[1] == "synced\t2/2\tsynced\tupdate-available\tupdate-image"
 
     r_err, _ = _call_bootstrap(

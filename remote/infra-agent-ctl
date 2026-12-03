@@ -397,13 +397,37 @@ case "$subcmd" in
                 done <<< "$cids"
             fi
 
-            if [[ "$mode" == "registry" ]]; then
-                if pull_out=$(docker compose pull --dry-run 2>&1); then
-                    if printf '%s\n' "$pull_out" | grep -qiE 'would pull|pulling|download|newer image|update'; then
-                        image_col="update-available"
-                    fi
-                else
-                    image_col="registry-err"
+            if [[ "$mode" == "registry" && "$image_col" == "in-sync" ]]; then
+                compose_imgs=$(docker compose config --images 2>/dev/null || true)
+                if [[ -n "$compose_imgs" ]]; then
+                    while IFS= read -r img; do
+                        [[ -z "$img" ]] && continue
+                        local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$img" 2>/dev/null || true)
+                        [[ -n "$local_digests" ]] || continue
+                        if ! remote_manifest=$(docker buildx imagetools inspect "$img" 2>/dev/null); then
+                            if ! remote_manifest=$(docker manifest inspect -v "$img" 2>/dev/null); then
+                                image_col="registry-err"
+                                break
+                            fi
+                        fi
+                        if ! printf '%s\n' "$remote_manifest" | grep -q 'sha256:'; then
+                            image_col="registry-err"
+                            break
+                        fi
+                        digest_matched=0
+                        while IFS= read -r repo_dig; do
+                            [[ -z "$repo_dig" ]] && continue
+                            dig="${repo_dig##*@}"
+                            if [[ "$dig" == sha256:* ]] && printf '%s\n' "$remote_manifest" | grep -qF "$dig"; then
+                                digest_matched=1
+                                break
+                            fi
+                        done <<< "$local_digests"
+                        if (( ! digest_matched )); then
+                            image_col="update-available"
+                            break
+                        fi
+                    done <<< "$compose_imgs"
                 fi
             fi
 
