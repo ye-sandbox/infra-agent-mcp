@@ -7,13 +7,7 @@
 
 ## Active Task
 
-### `[09.3]` Add local VM profile template and operational skills (`vm-onboarding`, `vm-safe-ops`)
-
-- [ ] Update `.gitignore` to ignore `profiles/*.md` while keeping `!profiles/TEMPLATE.md`, and create `profiles/TEMPLATE.md` with a compact, token-efficient LLM VM card schema (compatible with `pve_notes_set` secret-redaction checks).
-- [ ] Create `.agent/skills/vm-onboarding/SKILL.md` for strictly read-only SSH triage of new VMs -> scrubbed `profiles/<vm>.md` + Proxmox notes sync via `pve_notes_set` -> optional `infra-agent-ctl` bootstrap (`deploy/install-remote.sh --setup-user`) and `hosts.yaml`/`stacks.conf` snippet generation.
-- [ ] Create `.agent/skills/vm-safe-ops/SKILL.md` for safe SSH maintenance (OS patching, CVE remediation, upgrades) -> load profile -> inspect/create `agent-<YYYYMMDD>-<slug>` snapshot -> execute with prompt-injection hygiene -> validate smoke tests -> rollback on failure -> update profile and optionally delete old `agent-*` snapshot only with confirmation.
-- [ ] Update `AGENTS.md` (Section 8 local skills list), `README.md`, and `README.pt-br.md`.
-- [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh deploy/update-all.sh`, `git diff --check`) and create an atomic Conventional Commit.
+*(none — backlog empty)*
 
 ---
 
@@ -21,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [09.3] | Add local VM profile template and operational skills (`vm-onboarding`, `vm-safe-ops`) | `ba98fc2` | 2026-12-02 |
 | [09.2] | Add Proxmox VM notes sync (`pve_notes_get` and `pve_notes_set`) | `cb0779c` | 2026-12-02 |
 | [09.1] | Add Proxmox snapshot lifecycle (`pve_snapshot_list` and `pve_snapshot_action`) | `1c5bf54` | 2026-12-02 |
 | [07.2] | Add batch remote dispatcher deployment script | `bac4985` | 2026-11-29 |
