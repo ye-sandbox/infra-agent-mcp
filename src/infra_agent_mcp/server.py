@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote
@@ -12,6 +13,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from infra_agent_mcp.policy import (
+    _GIT_BUNDLE_MAX_BYTES,
     HostConfig,
     PolicyError,
     check_docker_prune,
@@ -21,6 +23,7 @@ from infra_agent_mcp.policy import (
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
+    check_stack_sync,
     check_unit_restart,
     load_hosts,
     redact_secrets,
@@ -34,7 +37,7 @@ Infrastructure tools over restricted SSH. Recommended flow:
 2. host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
 3. unit_status / service_logs / stack_logs: inspect logs (output is secret-redacted and truncated).
 4. stack_updates / stack_plan: batch drift/update checks or compose config validation.
-5. stack_apply / unit_restart / docker_prune: mutate only when needed.
+5. stack_sync / stack_apply / unit_restart / docker_prune: mutate only when needed.
 
 Tiers:
 - operational: stack_apply, unit_restart and docker_prune allowed on allowlisted stacks/units.
@@ -87,7 +90,7 @@ async def _run_remote(
     host: HostConfig,
     remote_cmd: str,
     keep_tail: bool = False,
-    stdin_data: str | None = None,
+    stdin_data: str | bytes | None = None,
     timeout_s: float | None = None,
 ) -> str:
     effective_timeout = _SSH_TIMEOUT_S if timeout_s is None else timeout_s
@@ -119,12 +122,13 @@ async def _run_remote(
         raise RuntimeError(
             "'ssh' executable not found on the MCP server host; install openssh-client."
         ) from exc
+    payload: bytes | None = None
+    if isinstance(stdin_data, str):
+        payload = stdin_data.encode("utf-8")
+    elif stdin_data is not None:
+        payload = stdin_data
     try:
-        comm = (
-            proc.communicate(stdin_data.encode("utf-8"))
-            if stdin_data is not None
-            else proc.communicate()
-        )
+        comm = proc.communicate(payload) if payload is not None else proc.communicate()
         out_b, err_b = await asyncio.wait_for(comm, timeout=effective_timeout)
     except TimeoutError as exc:
         proc.kill()
@@ -142,6 +146,139 @@ async def _run_remote(
     if proc.returncode != 0:
         raise RuntimeError(f"Remote command failed (exit {proc.returncode}): {safe}")
     return safe
+
+
+async def _run_local_git(*args: str, timeout_s: float | None = None) -> str:
+    """Run git locally with non-interactive auth using workstation credentials."""
+    effective_timeout = _SSH_BUILD_TIMEOUT_S if timeout_s is None else timeout_s
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+    }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("'git' executable not found on the MCP server host.") from exc
+    try:
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError(
+            f"Local git command timed out after {effective_timeout}s: git {args[0]}"
+        ) from exc
+    stdout = out_b.decode("utf-8", errors="replace")
+    stderr = err_b.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        detail = redact_secrets((stderr or stdout).strip())
+        raise RuntimeError(f"Local git command failed (exit {proc.returncode}): {detail}")
+    return stdout
+
+
+async def _create_local_git_bundle(repo_url: str, branch: str = "main") -> bytes:
+    """Fetch repo_url locally into a temporary bare repo and package refs/heads/<branch>."""
+    validate_identifier(branch, "branch")
+    if (
+        not repo_url
+        or any(c.isspace() for c in repo_url)
+        or "\x00" in repo_url
+        or repo_url.startswith("-")
+    ):
+        raise PolicyError(
+            "Invalid repo_url: must be non-empty without whitespace, NUL bytes, or leading '-'."
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        clone_dir = Path(tmp) / "repo.git"
+        bundle_path = Path(tmp) / "repo.bundle"
+        await _run_local_git(
+            "clone",
+            "--bare",
+            "--single-branch",
+            "--branch",
+            branch,
+            "--",
+            repo_url,
+            str(clone_dir),
+        )
+        await _run_local_git(
+            "-C",
+            str(clone_dir),
+            "bundle",
+            "create",
+            str(bundle_path),
+            "HEAD",
+            f"refs/heads/{branch}",
+        )
+        bundle_bytes = bundle_path.read_bytes()
+    if not bundle_bytes:
+        raise RuntimeError("Created git bundle is empty.")
+    if len(bundle_bytes) > _GIT_BUNDLE_MAX_BYTES:
+        raise PolicyError(
+            f"Git bundle is {len(bundle_bytes)} bytes, exceeding the {_GIT_BUNDLE_MAX_BYTES}-byte limit."
+        )
+    return bundle_bytes
+
+
+async def _local_git_ls_remote(repo_url: str, ref: str = "HEAD") -> str | None:
+    """Resolve a remote git ref SHA locally; returns None if ls-remote fails."""
+    try:
+        out = await _run_local_git("ls-remote", "--", repo_url, ref, timeout_s=_SSH_TIMEOUT_S)
+    except RuntimeError:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if parts:
+            return parts[0]
+    return None
+
+
+async def _resolve_no_auth_git_updates(cfg: HostConfig, tsv: str) -> str:
+    """Resolve no-auth(<short_sha>) rows locally when host.stack_repos has the stack's repo_url."""
+    if not cfg.stack_repos:
+        return tsv
+    lines = tsv.splitlines()
+    rows: list[list[str] | str] = []
+    pending: list[tuple[list[str], str, str]] = []
+    for line in lines:
+        cols = line.split("\t")
+        if (
+            len(cols) == 5
+            and cols[0] in cfg.stack_repos
+            and cols[2].startswith("no-auth(")
+            and cols[2].endswith(")")
+        ):
+            local_sha = cols[2][8:-1]
+            if local_sha:
+                pending.append((cols, cols[0], local_sha))
+        rows.append(cols if len(cols) == 5 else line)
+    if not pending:
+        return tsv
+
+    shas = await asyncio.gather(
+        *(_local_git_ls_remote(cfg.stack_repos[stack]) for _, stack, _ in pending)
+    )
+    for (cols, _, local_sha), remote_full in zip(pending, shas, strict=True):
+        if not remote_full:
+            continue
+        remote_sha = remote_full[: len(local_sha)]
+        if local_sha == remote_sha:
+            cols[2] = "synced"
+            if cols[4] in ("git-no-auth", "git-err"):
+                cols[4] = "ok"
+        else:
+            cols[2] = f"behind({local_sha}->{remote_sha})"
+            if cols[4] in ("git-no-auth", "git-err", "update-image", "registry-err", "ok"):
+                cols[4] = "update-git"
+    resolved = "\n".join("\t".join(r) if isinstance(r, list) else r for r in rows)
+    return f"{resolved}\n" if tsv.endswith("\n") else resolved
 
 
 def _require_stack(cfg: HostConfig, stack: str) -> None:
@@ -168,6 +305,8 @@ async def list_hosts() -> list[dict[str, object]]:
             "restart_units": list(h.restart_units),
             "allowed_vmids": list(h.allowed_vmids),
             "allowed_stack_roots": list(h.allowed_stack_roots),
+            "allowed_repo_prefixes": list(h.allowed_repo_prefixes),
+            "stack_repos": dict(h.stack_repos),
             "role": h.role,
             "tags": list(h.tags),
         }
@@ -307,11 +446,12 @@ async def stack_updates(host: str, check_registry: bool = False) -> str:
         validate_identifier(stack, "stack")
     mode = "registry" if check_registry else "offline"
     timeout_s = _SSH_BUILD_TIMEOUT_S if check_registry else _SSH_TIMEOUT_S
-    return await _run_remote(
+    raw = await _run_remote(
         cfg,
         f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}",
         timeout_s=timeout_s,
     )
+    return await _resolve_no_auth_git_updates(cfg, raw)
 
 
 @mcp.tool(annotations=_WRITE)
@@ -340,14 +480,17 @@ async def stack_bootstrap(
     host: str,
     root: str,
     stack: str,
-    source: Literal["git", "compose"],
+    source: Literal["git", "bundle", "compose"],
     repo_url: str = "",
     compose_yaml: str = "",
     confirm: bool = False,
+    branch: str = "main",
 ) -> str:
     """Bootstrap a new Docker Compose stack under an allowlisted stack root and register it.
 
-    - source="git": clones repo_url (matching allowed_repo_prefixes) into <root_dir>/<stack>.
+    - source="bundle": packages repo_url locally (using workstation credentials) into a git bundle
+      (max 50 MiB) and pipes it over SSH stdin (no Git keys needed on the VM).
+    - source="git": clones repo_url directly on the VM (matching allowed_repo_prefixes).
     - source="compose": writes compose_yaml over SSH stdin to <root_dir>/<stack>/docker-compose.yml.
     Validates with `docker compose config --quiet` and rolls back on failure; critical needs confirm=True.
     """
@@ -360,7 +503,16 @@ async def stack_bootstrap(
         repo_url=repo_url,
         compose_yaml=compose_yaml,
         confirm=confirm,
+        branch=branch,
     )
+    if source == "bundle":
+        bundle_bytes = await _create_local_git_bundle(repo_url, branch=branch)
+        return await _run_remote(
+            cfg,
+            f"stack-bootstrap {root} {stack} bundle {repo_url}",
+            stdin_data=bundle_bytes,
+            timeout_s=_SSH_BUILD_TIMEOUT_S,
+        )
     if source == "git":
         return await _run_remote(
             cfg,
@@ -371,6 +523,34 @@ async def stack_bootstrap(
         cfg,
         f"stack-bootstrap {root} {stack} compose",
         stdin_data=compose_yaml,
+        timeout_s=_SSH_BUILD_TIMEOUT_S,
+    )
+
+
+@mcp.tool(annotations=_WRITE)
+async def stack_sync(
+    host: str,
+    stack: str,
+    branch: str = "main",
+    repo_url: str = "",
+    build: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Sync an allowlisted git-backed stack via a zero-key local git bundle over SSH stdin.
+
+    Resolves repo_url (or host.stack_repos[stack]), creates a single-branch bundle locally (max 50 MiB),
+    verifies and fast-forwards on the VM, and runs `docker compose up -d --build` when build=True.
+    """
+    cfg = _get_host(host)
+    effective_repo = check_stack_sync(
+        cfg, stack, repo_url=repo_url, confirm=confirm, branch=branch
+    )
+    bundle_bytes = await _create_local_git_bundle(effective_repo, branch=branch)
+    mode = "build" if build else "pull-only"
+    return await _run_remote(
+        cfg,
+        f"stack-sync {stack} {branch} {mode}",
+        stdin_data=bundle_bytes,
         timeout_s=_SSH_BUILD_TIMEOUT_S,
     )
 

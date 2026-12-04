@@ -1,6 +1,7 @@
 import pytest
 
 from infra_agent_mcp.policy import (
+    _GIT_BUNDLE_MAX_BYTES,
     HostConfig,
     PolicyError,
     check_docker_prune,
@@ -10,6 +11,7 @@ from infra_agent_mcp.policy import (
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
+    check_stack_sync,
     check_unit_restart,
     load_hosts,
     redact_secrets,
@@ -452,3 +454,138 @@ def test_check_self_update_policy() -> None:
     check_self_update(crit, confirm=True)
     with pytest.raises(PolicyError, match="sensitive"):
         check_self_update(sens, confirm=True)
+
+
+def test_load_hosts_stack_repos_validation(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text(
+        "hosts:\n  a:\n    ssh_host: a\n    tier: operational\n"
+        "    allowed_stacks: [app]\n"
+        "    allowed_repo_prefixes: ['https://github.com/org/']\n"
+        "    stack_repos:\n      app: https://github.com/org/app.git\n"
+    )
+    h = load_hosts(f)["a"]
+    assert h.stack_repos == {"app": "https://github.com/org/app.git"}
+
+    bad_cases = (
+        (
+            "tier: sensitive\n    allowed_stacks: [app]\n"
+            "    stack_repos: {app: 'https://github.com/org/app.git'}",
+            "stack_repos",
+        ),
+        (
+            "tier: operational\n    allowed_stacks: [app]\n    stack_repos: [app]",
+            "mapping",
+        ),
+        (
+            "tier: operational\n    allowed_stacks: [app]\n"
+            "    allowed_repo_prefixes: ['https://github.com/org/']\n"
+            "    stack_repos: {'../x': 'https://github.com/org/x.git'}",
+            "Invalid stack",
+        ),
+        (
+            "tier: operational\n    allowed_stacks: [app]\n"
+            "    allowed_repo_prefixes: ['https://github.com/org/']\n"
+            "    stack_repos: {other: 'https://github.com/org/other.git'}",
+            "allowed_stacks",
+        ),
+        (
+            "tier: operational\n    allowed_stacks: [app]\n"
+            "    allowed_repo_prefixes: ['https://github.com/org/']\n"
+            "    stack_repos: {app: 'https://evil.com/org/app.git'}",
+            "allowed_repo_prefixes",
+        ),
+        (
+            "tier: operational\n    allowed_stacks: [app]\n"
+            "    allowed_repo_prefixes: ['https://']\n"
+            "    stack_repos: {app: 'https://user:secret@github.com/org/app.git'}",
+            "embedded credentials",
+        ),
+    )
+    for body, match in bad_cases:
+        f.write_text(f"hosts:\n  a:\n    ssh_host: a\n    {body}\n")
+        with pytest.raises(PolicyError, match=match):
+            load_hosts(f)
+
+
+def test_check_stack_bootstrap_bundle_and_sync_policy() -> None:
+    from pathlib import Path
+
+    ctl_text = (Path(__file__).resolve().parents[1] / "remote" / "infra-agent-ctl").read_text()
+    assert f"GIT_BUNDLE_MAX_BYTES={_GIT_BUNDLE_MAX_BYTES}" in ctl_text
+
+    def mk(tier, stacks=("app",), prefixes=("https://github.com/org/",), repos=None):
+        return HostConfig(
+            name="h",
+            ssh_host="h",
+            tier=tier,
+            allowed_stacks=stacks,
+            allowed_repo_prefixes=prefixes,
+            allowed_stack_roots=("apps",),
+            stack_repos=repos if repos is not None else {"app": "https://github.com/org/app.git"},
+        )
+
+    # stack_bootstrap(source="bundle")
+    check_stack_bootstrap(
+        mk("operational"), "apps", "app", "bundle", repo_url="https://github.com/org/app.git"
+    )
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_bootstrap(
+            mk("critical"), "apps", "app", "bundle", repo_url="https://github.com/org/app.git"
+        )
+    check_stack_bootstrap(
+        mk("critical"),
+        "apps",
+        "app",
+        "bundle",
+        repo_url="https://github.com/org/app.git",
+        confirm=True,
+    )
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_bootstrap(
+            mk("sensitive"),
+            "apps",
+            "app",
+            "bundle",
+            repo_url="https://github.com/org/app.git",
+            confirm=True,
+        )
+    with pytest.raises(PolicyError, match="Invalid branch"):
+        check_stack_bootstrap(
+            mk("operational"),
+            "apps",
+            "app",
+            "bundle",
+            repo_url="https://github.com/org/app.git",
+            branch="-bad",
+        )
+    with pytest.raises(PolicyError, match="embedded credentials"):
+        check_stack_bootstrap(
+            mk("operational", prefixes=("https://",)),
+            "apps",
+            "app",
+            "bundle",
+            repo_url="https://user:pass@github.com/org/app.git",
+        )
+
+    # check_stack_sync
+    assert check_stack_sync(mk("operational"), "app") == "https://github.com/org/app.git"
+    assert (
+        check_stack_sync(mk("operational"), "app", repo_url="https://github.com/org/other.git")
+        == "https://github.com/org/other.git"
+    )
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_sync(mk("critical"), "app", confirm=False)
+    assert (
+        check_stack_sync(mk("critical"), "app", confirm=True) == "https://github.com/org/app.git"
+    )
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_sync(mk("sensitive"), "app", confirm=True)
+    with pytest.raises(PolicyError, match="allowed_stacks"):
+        check_stack_sync(mk("operational"), "other", repo_url="https://github.com/org/other.git")
+    with pytest.raises(PolicyError, match="stack_repos"):
+        check_stack_sync(mk("operational", repos={}), "app")
+    with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
+        check_stack_sync(mk("operational"), "app", repo_url="https://evil.com/org/app.git")
+    with pytest.raises(PolicyError, match="Invalid branch"):
+        check_stack_sync(mk("operational"), "app", branch="../main")

@@ -47,6 +47,9 @@ _PVE_NOTES_MAX_BYTES = 16_384
 # INVARIANT: byte cap must stay identical to COMPOSE_YAML_MAX_BYTES in remote/infra-agent-ctl.
 _COMPOSE_YAML_MAX_BYTES = 65_536
 
+# INVARIANT: byte cap must stay identical to GIT_BUNDLE_MAX_BYTES in remote/infra-agent-ctl.
+_GIT_BUNDLE_MAX_BYTES = 52_428_800
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -66,9 +69,60 @@ class HostConfig:
     allowed_vmids: tuple[int, ...] = field(default_factory=tuple)
     allowed_stack_roots: tuple[str, ...] = field(default_factory=tuple)
     allowed_repo_prefixes: tuple[str, ...] = field(default_factory=tuple)
+    stack_repos: dict[str, str] = field(default_factory=dict)
     # Informational metadata only: never consulted by any policy check.
     role: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
+
+
+def _validate_repo_url(host_name: str, repo_url: str, allowed_prefixes: tuple[str, ...]) -> None:
+    """Validate repo_url syntax, secret-hygiene, and allowed_repo_prefixes membership."""
+    if (
+        not isinstance(repo_url, str)
+        or not repo_url
+        or any(c.isspace() for c in repo_url)
+        or "\x00" in repo_url
+        or repo_url.startswith("-")
+    ):
+        raise PolicyError(
+            "Invalid repo_url: must be non-empty without whitespace, NUL bytes, or leading '-'."
+        )
+    # INVARIANT: never embed inline credentials/tokens in repo_url.
+    if redact_secrets(repo_url) != repo_url:
+        raise PolicyError("Invalid repo_url: must not contain embedded credentials or tokens.")
+    if not allowed_prefixes or not any(repo_url.startswith(prefix) for prefix in allowed_prefixes):
+        allowed = ", ".join(allowed_prefixes) or "none configured"
+        raise PolicyError(
+            f"Repository '{repo_url}' does not match allowed_repo_prefixes for host '{host_name}' "
+            f"(allowed: {allowed})."
+        )
+
+
+def _parse_stack_repos(
+    host: str,
+    raw: object,
+    allowed_stacks: tuple[str, ...],
+    allowed_prefixes: tuple[str, ...],
+) -> dict[str, str]:
+    """Parse stack_repos mapping, validating stack names against allowed_stacks and repo prefixes."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PolicyError(f"Host '{host}': stack_repos must be a mapping of stack -> repo_url.")
+    parsed: dict[str, str] = {}
+    for stack, repo_url in raw.items():
+        if not isinstance(stack, str):
+            raise PolicyError(f"Host '{host}': stack_repos keys must be stack identifier strings.")
+        validate_identifier(stack, "stack")
+        if stack not in allowed_stacks:
+            allowed = ", ".join(allowed_stacks) or "none configured"
+            raise PolicyError(
+                f"Host '{host}': stack_repos entry '{stack}' is not in allowed_stacks "
+                f"(allowed: {allowed})."
+            )
+        _validate_repo_url(host, repo_url, allowed_prefixes)
+        parsed[stack] = repo_url
+    return parsed
 
 
 def _parse_vmids(host: str, raw: object) -> tuple[int, ...]:
@@ -122,17 +176,28 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
                 f"Host '{name}' is tier 'sensitive' (read-only): remove allowed_repo_prefixes "
                 "or change the tier to 'critical' or 'operational'."
             )
+        if tier == "sensitive" and cfg.get("stack_repos"):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove stack_repos "
+                "or change the tier to 'critical' or 'operational'."
+            )
+        allowed_stacks = tuple(cfg.get("allowed_stacks") or ())
+        allowed_repo_prefixes = tuple(cfg.get("allowed_repo_prefixes") or ())
+        stack_repos = _parse_stack_repos(
+            name, cfg.get("stack_repos"), allowed_stacks, allowed_repo_prefixes
+        )
         hosts[name] = HostConfig(
             name=name,
             ssh_host=cfg["ssh_host"],
             tier=tier,
-            allowed_stacks=tuple(cfg.get("allowed_stacks") or ()),
+            allowed_stacks=allowed_stacks,
             allowed_units=tuple(cfg.get("allowed_units") or ()),
             allowed_containers=tuple(cfg.get("allowed_containers") or ()),
             restart_units=tuple(cfg.get("restart_units") or ()),
             allowed_vmids=vmids,
             allowed_stack_roots=tuple(cfg.get("allowed_stack_roots") or ()),
-            allowed_repo_prefixes=tuple(cfg.get("allowed_repo_prefixes") or ()),
+            allowed_repo_prefixes=allowed_repo_prefixes,
+            stack_repos=stack_repos,
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
@@ -205,12 +270,15 @@ def check_stack_bootstrap(
     repo_url: str = "",
     compose_yaml: str = "",
     confirm: bool = False,
+    branch: str = "main",
 ) -> None:
     """Enforce per-tier policy, root/repo allowlists, and secret checks before stack-bootstrap."""
     validate_identifier(root, "root")
     validate_identifier(stack, "stack")
-    if source not in ("git", "compose"):
-        raise PolicyError(f"Unsupported bootstrap source: '{source}' (use git or compose).")
+    if source not in ("git", "bundle", "compose"):
+        raise PolicyError(
+            f"Unsupported bootstrap source: '{source}' (use git, bundle or compose)."
+        )
     if host.tier == "sensitive":
         raise PolicyError(
             f"Host '{host.name}' is tier 'sensitive': stack bootstrap is disabled."
@@ -221,24 +289,9 @@ def check_stack_bootstrap(
             f"Stack root '{root}' is not in allowed_stack_roots for host '{host.name}' "
             f"(allowed: {allowed})."
         )
-    if source == "git":
-        if (
-            not repo_url
-            or any(c.isspace() for c in repo_url)
-            or "\x00" in repo_url
-            or repo_url.startswith("-")
-        ):
-            raise PolicyError(
-                "Invalid repo_url: must be non-empty without whitespace, NUL bytes, or leading '-'."
-            )
-        if not host.allowed_repo_prefixes or not any(
-            repo_url.startswith(prefix) for prefix in host.allowed_repo_prefixes
-        ):
-            allowed = ", ".join(host.allowed_repo_prefixes) or "none configured"
-            raise PolicyError(
-                f"Repository '{repo_url}' does not match allowed_repo_prefixes for host '{host.name}' "
-                f"(allowed: {allowed})."
-            )
+    if source in ("git", "bundle"):
+        validate_identifier(branch, "branch")
+        _validate_repo_url(host.name, repo_url, host.allowed_repo_prefixes)
     else:
         if not compose_yaml or not compose_yaml.strip():
             raise PolicyError("compose_yaml is required when source='compose'.")
@@ -258,6 +311,39 @@ def check_stack_bootstrap(
         raise PolicyError(
             f"Host '{host.name}' is tier 'critical': pass confirm=True to bootstrap stack '{stack}'."
         )
+
+
+def check_stack_sync(
+    host: HostConfig,
+    stack: str,
+    repo_url: str = "",
+    confirm: bool = False,
+    branch: str = "main",
+) -> str:
+    """Enforce per-tier policy, stack allowlist, and repo prefix allowlist before stack-sync."""
+    validate_identifier(stack, "stack")
+    validate_identifier(branch, "branch")
+    if host.tier == "sensitive":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'sensitive': stack sync is disabled."
+        )
+    if stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks) or "none configured"
+        raise PolicyError(
+            f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
+        )
+    effective_repo = repo_url or host.stack_repos.get(stack, "")
+    if not effective_repo:
+        raise PolicyError(
+            f"No repo_url provided and stack '{stack}' is not configured in stack_repos "
+            f"for host '{host.name}'."
+        )
+    _validate_repo_url(host.name, effective_repo, host.allowed_repo_prefixes)
+    if host.tier == "critical" and not confirm:
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
+        )
+    return effective_repo
 
 
 def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:

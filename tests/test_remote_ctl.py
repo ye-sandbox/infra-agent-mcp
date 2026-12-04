@@ -740,6 +740,7 @@ def _call_bootstrap(env, command, stdin_bytes=None, extra_env=None):
         e.update(extra_env)
     r = subprocess.run(
         [BASH, str(env["script"])],
+        cwd=env["script"].parent,
         env=e,
         input=stdin_bytes,
         capture_output=True,
@@ -1078,3 +1079,278 @@ def test_self_update_guards_and_atomic_replace(env, tmp_path) -> None:
     assert r_upd.returncode == 0, r_upd.stderr
     assert "updated infra-agent-ctl" in r_upd.stdout
     assert env["script"].read_text() == updated
+
+
+def _init_git_repo(repo_dir: Path, compose_text: str = "services:\n  web:\n    image: nginx:alpine\n"):
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    g_env = {
+        "PATH": "/usr/bin:/bin",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, env=g_env, check=True)
+    (repo_dir / "docker-compose.yml").write_text(compose_text)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, env=g_env, check=True)
+    return g_env
+
+
+def test_stack_bootstrap_bundle_and_rollback(env, tmp_path) -> None:
+    roots_dir = _setup_bootstrap_env(env, tmp_path)
+    # Remove fake git so infra-agent-ctl uses real git for bundle verify + clone.
+    (env["bin"] / "git").unlink()
+    (env["conf"] / "repos.conf").write_text("https://github.com/org/\n")
+
+    upstream = tmp_path / "upstream"
+    _init_git_repo(upstream)
+    bundle_file = tmp_path / "app.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle_file), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+    bundle_bytes = bundle_file.read_bytes()
+
+    # Rollback on docker compose config failure leaves no directory or stacks.conf entry.
+    r_fail, _ = _call_bootstrap(
+        env,
+        "stack-bootstrap apps badbundle bundle https://github.com/org/badbundle.git",
+        stdin_bytes=bundle_bytes,
+        extra_env={"FAKE_DOCKER_CONFIG_FAIL": "1"},
+    )
+    assert r_fail.returncode != 0
+    assert not (roots_dir / "badbundle").exists()
+    assert "badbundle=" not in (env["conf"] / "stacks.conf").read_text()
+
+    # Valid bundle clones, sets origin to repo_url, validates compose, and registers stack.
+    r_ok, log = _call_bootstrap(
+        env,
+        "stack-bootstrap apps goodbundle bundle https://github.com/org/goodbundle.git",
+        stdin_bytes=bundle_bytes,
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    assert "docker compose config --quiet" in log
+    origin = subprocess.run(
+        ["git", "-C", str(roots_dir / "goodbundle"), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert origin == "https://github.com/org/goodbundle.git"
+    assert f"goodbundle={roots_dir / 'goodbundle'}" in (env["conf"] / "stacks.conf").read_text()
+
+    # Disallowed repo_url prefix fails when repos.conf is present.
+    r_repo, _ = _call_bootstrap(
+        env,
+        "stack-bootstrap apps evilbundle bundle https://evil.com/org/evil.git",
+        stdin_bytes=bundle_bytes,
+    )
+    assert r_repo.returncode != 0 and "not in allowlist" in r_repo.stderr
+
+    # Empty and corrupt bundles fail closed.
+    r_empty, _ = _call_bootstrap(env, "stack-bootstrap apps emptyb bundle", stdin_bytes=b"")
+    assert r_empty.returncode != 0 and "empty" in r_empty.stderr
+    r_corrupt, _ = _call_bootstrap(env, "stack-bootstrap apps badb bundle", stdin_bytes=b"not a bundle")
+    assert r_corrupt.returncode != 0
+
+    # Oversized bundle fails closed (test cap logic using small GIT_BUNDLE_MAX_BYTES).
+    small_ctl = tmp_path / "ctl_small"
+    small_ctl.write_text(
+        env["script"].read_text().replace("GIT_BUNDLE_MAX_BYTES=52428800", "GIT_BUNDLE_MAX_BYTES=10")
+    )
+    small_ctl.chmod(0o755)
+    r_big = subprocess.run(
+        [BASH, str(small_ctl)],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{env['bin']}:/usr/bin:/bin",
+            "FAKE_LOG": str(env["log"]),
+            "USER": "tester",
+            "SSH_ORIGINAL_COMMAND": "stack-bootstrap apps bigb bundle",
+        },
+        input=bundle_bytes,
+        capture_output=True,
+        check=False,
+    )
+    assert r_big.returncode != 0 and b"exceeds 10 bytes" in r_big.stderr
+
+
+def test_stack_sync_real_git_and_guards(env, tmp_path) -> None:
+    _setup_bootstrap_env(env, tmp_path)
+    (env["bin"] / "git").unlink()
+
+    upstream = tmp_path / "upstream"
+    g_env = _init_git_repo(upstream, compose_text="services:\n  web:\n    image: nginx:1\n")
+    stack_dir = tmp_path / "stacks" / "syncapp"
+    subprocess.run(["git", "clone", str(upstream), str(stack_dir)], check=True)
+    (env["conf"] / "stacks.conf").write_text(f"syncapp={stack_dir}\n")
+
+    # Commit v2 upstream and create bundle.
+    (upstream / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:2\n")
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=upstream, env=g_env, check=True)
+    bundle_v2 = tmp_path / "v2.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle_v2), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+
+    # pull-only fast-forwards without running docker compose up.
+    env["log"].write_text("")
+    r_pull, log_pull = _call_bootstrap(
+        env, "stack-sync syncapp main pull-only", stdin_bytes=bundle_v2.read_bytes()
+    )
+    assert r_pull.returncode == 0, r_pull.stderr
+    assert "image: nginx:2" in (stack_dir / "docker-compose.yml").read_text()
+    assert "docker compose up" not in log_pull
+
+    # Commit v3 upstream and sync with build=True.
+    (upstream / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:3\n")
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v3"], cwd=upstream, env=g_env, check=True)
+    bundle_v3 = tmp_path / "v3.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle_v3), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+
+    env["log"].write_text("")
+    r_build, log_build = _call_bootstrap(
+        env, "stack-sync syncapp main build", stdin_bytes=bundle_v3.read_bytes()
+    )
+    assert r_build.returncode == 0, r_build.stderr
+    assert "image: nginx:3" in (stack_dir / "docker-compose.yml").read_text()
+    compose_cmds = [line for line in log_build.splitlines() if line.startswith("docker compose")]
+    assert compose_cmds == [
+        "docker compose config --quiet",
+        "docker compose up -d --build",
+        "docker compose ps",
+    ]
+
+    # Dirty working tree refuses sync.
+    (stack_dir / "untracked.txt").write_text("dirty\n")
+    r_dirty, _ = _call_bootstrap(
+        env, "stack-sync syncapp main build", stdin_bytes=bundle_v3.read_bytes()
+    )
+    assert r_dirty.returncode != 0 and "uncommitted local changes" in r_dirty.stderr
+    (stack_dir / "untracked.txt").unlink()
+
+    # Diverged local commit refuses --ff-only merge.
+    (stack_dir / "local.txt").write_text("local\n")
+    subprocess.run(["git", "add", "."], cwd=stack_dir, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "local"], cwd=stack_dir, env=g_env, check=True)
+    (upstream / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:4\n")
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v4"], cwd=upstream, env=g_env, check=True)
+    bundle_v4 = tmp_path / "v4.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle_v4), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+    r_div, _ = _call_bootstrap(
+        env, "stack-sync syncapp main build", stdin_bytes=bundle_v4.read_bytes()
+    )
+    assert r_div.returncode != 0
+
+    # Non-git directory and readonly mode fail closed.
+    nogit_dir = tmp_path / "stacks" / "nogit"
+    nogit_dir.mkdir(parents=True)
+    (env["conf"] / "stacks.conf").write_text(f"syncapp={stack_dir}\nnogit={nogit_dir}\n")
+    r_nogit, _ = _call_bootstrap(
+        env, "stack-sync nogit main build", stdin_bytes=bundle_v4.read_bytes()
+    )
+    assert r_nogit.returncode != 0 and "not a git repository" in r_nogit.stderr
+
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = _call_bootstrap(
+        env, "stack-sync syncapp main build", stdin_bytes=bundle_v4.read_bytes()
+    )
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+
+
+def test_stack_updates_no_auth_ahead_and_diverged(env, tmp_path) -> None:
+    _setup_updates_env(env, tmp_path)
+    stacks_root = tmp_path / "stacks"
+    for name in ("ahead", "diverged"):
+        d = stacks_root / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ".git").mkdir()
+    with (env["conf"] / "stacks.conf").open("a") as f:
+        f.write(f"ahead={stacks_root / 'ahead'}\ndiverged={stacks_root / 'diverged'}\n")
+
+    fake_git = """#!/usr/bin/env bash
+echo "git $*" >> "$FAKE_LOG"
+while [[ "$1" == "-c" ]]; do
+    shift 2
+done
+stack=$(basename "$PWD")
+if [[ "$1" == "status" ]]; then
+    exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--short" ]]; then
+    echo "abc1234"
+    exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--abbrev-ref" ]]; then
+    echo "main"
+    exit 0
+fi
+if [[ "$1" == "ls-remote" ]]; then
+    if [[ "${FAKE_NO_AUTH:-0}" == "1" ]]; then
+        echo "fatal: could not read Username for 'https://github.com': terminal prompts disabled" >&2
+        exit 128
+    fi
+    echo "def5678999999999999999999999999999999999\trefs/heads/main"
+    exit 0
+fi
+if [[ "$1" == "cat-file" && "$2" == "-t" ]]; then
+    [[ "$stack" == "ahead" || "$stack" == "diverged" ]] && echo "commit"
+    exit 0
+fi
+if [[ "$1" == "merge-base" && "$2" == "--is-ancestor" ]]; then
+    if [[ "$stack" == "ahead" && "$3" == "def5678"* ]]; then
+        exit 0
+    fi
+    exit 1
+fi
+"""
+    (env["bin"] / "git").write_text(fake_git)
+    (env["bin"] / "git").chmod(0o755)
+
+    r_adv, _ = _call_bootstrap(env, "stack-updates offline behind ahead diverged")
+    assert r_adv.returncode == 0, r_adv.stderr
+    rows = {line.split("\t")[0]: line.split("\t") for line in r_adv.stdout.strip().splitlines()[1:]}
+    assert rows["behind"] == ["behind", "2/2", "behind(abc1234->def5678)", "in-sync", "update-git"]
+    assert rows["ahead"] == ["ahead", "2/2", "ahead(abc1234->def5678)", "in-sync", "git-ahead"]
+    assert rows["diverged"] == ["diverged", "2/2", "diverged(abc1234<>def5678)", "in-sync", "git-diverged"]
+
+    r_noauth, _ = _call_bootstrap(
+        env, "stack-updates offline ahead", extra_env={"FAKE_NO_AUTH": "1"}
+    )
+    assert r_noauth.returncode == 0, r_noauth.stderr
+    assert r_noauth.stdout.strip().splitlines()[1] == "ahead\t2/2\tno-auth(abc1234)\tin-sync\tgit-no-auth"
+
+
+def test_git_terminal_prompt_disabled_in_deploy_and_bootstrap(env, tmp_path) -> None:
+    _setup_bootstrap_env(env, tmp_path)
+    (env["bin"] / "git").write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "git $*|PROMPT=${GIT_TERMINAL_PROMPT:-}" >> "$FAKE_LOG"\n'
+        'if [[ "$*" == *"clone"* ]]; then\n'
+        '  mkdir -p "${@: -1}"\n'
+        '  printf "services:\\n  web:\\n    image: nginx\\n" > "${@: -1}/docker-compose.yml"\n'
+        'fi\n'
+    )
+    (env["bin"] / "git").chmod(0o755)
+
+    r_dep, log_dep = call(env, "stack-apply app deploy")
+    assert r_dep.returncode == 0
+    assert "|PROMPT=0" in log_dep
+
+    env["log"].write_text("")
+    r_boot, log_boot = _call_bootstrap(
+        env, "stack-bootstrap apps myapp git git@github.com:org/myapp.git"
+    )
+    assert r_boot.returncode == 0
+    assert "|PROMPT=0" in log_boot

@@ -15,6 +15,8 @@ GIT_DEPLOY_KEY="/etc/infra-agent-ctl/git_deploy_key"
 PVE_NOTES_MAX_BYTES=16384
 # INVARIANT: byte cap must stay identical to _COMPOSE_YAML_MAX_BYTES in policy.py.
 COMPOSE_YAML_MAX_BYTES=65536
+# INVARIANT: byte cap must stay identical to _GIT_BUNDLE_MAX_BYTES in policy.py.
+GIT_BUNDLE_MAX_BYTES=52428800
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -110,6 +112,34 @@ require_writable() {
     if [[ -f "$MODE_FILE" ]] && [[ "$(tr -d '[:space:]' < "$MODE_FILE")" == "readonly" ]]; then
         fail "host is in readonly mode ($MODE_FILE); mutation blocked"
     fi
+}
+
+read_git_bundle_stdin() {
+    local dest="$1"
+    head -c $((GIT_BUNDLE_MAX_BYTES + 1)) > "$dest"
+    local bundle_bytes
+    bundle_bytes=$(wc -c < "$dest" | tr -d '[:space:]')
+    if (( bundle_bytes == 0 )); then
+        fail "git bundle payload is empty"
+    fi
+    if (( bundle_bytes > GIT_BUNDLE_MAX_BYTES )); then
+        fail "git bundle payload exceeds ${GIT_BUNDLE_MAX_BYTES} bytes"
+    fi
+}
+
+require_repo_allowed() {
+    local repo_url="$1"
+    [[ "$repo_url" != -* ]] || fail "invalid repo_url: leading '-' forbidden"
+    [[ -f "$REPOS_CONFIG" ]] || fail "repos config not found ($REPOS_CONFIG)"
+    local repo_allowed=0 prefix
+    while IFS= read -r prefix || [[ -n "$prefix" ]]; do
+        [[ -z "$prefix" || "$prefix" == \#* ]] && continue
+        if [[ "$repo_url" == "$prefix"* ]]; then
+            repo_allowed=1
+            break
+        fi
+    done < "$REPOS_CONFIG"
+    (( repo_allowed )) || fail "repo_url '$repo_url' not in allowlist ($REPOS_CONFIG)"
 }
 
 raw_cmd="${SSH_ORIGINAL_COMMAND:-}"
@@ -401,6 +431,8 @@ case "$subcmd" in
         else
             git_ssh_cmd="ssh -o BatchMode=yes"
         fi
+        tmp_ls_err=$(mktemp)
+        trap 'rm -f "$tmp_ls_err"' EXIT
         printf 'STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n'
         for stack in "${args[@]:2}"; do
             validate_ident "$stack"
@@ -426,16 +458,48 @@ case "$subcmd" in
                     ref="refs/heads/${branch}"
                     [[ -z "$branch" || "$branch" == "HEAD" ]] && ref="HEAD"
                     # INVARIANT: GIT_TERMINAL_PROMPT=0 and BatchMode=yes ensure ls-remote never hangs on auth.
-                    remote_line=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" ls-remote origin "$ref" 2>/dev/null | head -n1 || true)
-                    if [[ -z "$remote_line" || -z "$local_sha" ]]; then
+                    : > "$tmp_ls_err"
+                    remote_line=""
+                    remote_err=""
+                    if remote_out=$(GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" ls-remote origin "$ref" 2>"$tmp_ls_err"); then
+                        remote_line=$(printf '%s\n' "$remote_out" | head -n1)
+                    else
+                        remote_err=$(cat "$tmp_ls_err" 2>/dev/null || true)
+                    fi
+                    if [[ -z "$local_sha" ]]; then
                         git_col="ls-remote-err"
+                    elif [[ -z "$remote_line" ]]; then
+                        if printf '%s' "$remote_err" | grep -Eiq 'could not read Username|terminal prompts disabled|Permission denied|Authentication failed|Host key verification failed|No such device or address|Repository not found'; then
+                            git_col="no-auth(${local_sha})"
+                        else
+                            git_col="ls-remote-err"
+                        fi
                     else
                         remote_full="${remote_line%%[[:space:]]*}"
                         remote_sha="${remote_full:0:${#local_sha}}"
                         if [[ "$local_sha" == "$remote_sha" ]]; then
                             git_col="synced"
                         else
-                            git_col="behind(${local_sha}->${remote_sha})"
+                            remote_type=$(git_in_stack "$stack_dir" cat-file -t "$remote_full" 2>/dev/null || true)
+                            if [[ "$remote_type" == "commit" ]]; then
+                                if git_in_stack "$stack_dir" merge-base --is-ancestor "$remote_full" HEAD 2>/dev/null; then
+                                    git_col="ahead(${local_sha}->${remote_sha})"
+                                elif git_in_stack "$stack_dir" merge-base --is-ancestor HEAD "$remote_full" 2>/dev/null; then
+                                    git_col="behind(${local_sha}->${remote_sha})"
+                                else
+                                    git_col="diverged(${local_sha}<>${remote_sha})"
+                                fi
+                            else
+                                tracking_ref=""
+                                if [[ -n "$branch" && "$branch" != "HEAD" ]]; then
+                                    tracking_ref=$(git_in_stack "$stack_dir" rev-parse --verify --quiet "refs/remotes/origin/${branch}" 2>/dev/null || true)
+                                fi
+                                if [[ -n "$tracking_ref" ]] && ! git_in_stack "$stack_dir" merge-base --is-ancestor HEAD "$tracking_ref" 2>/dev/null; then
+                                    git_col="diverged(${local_sha}<>${remote_sha})"
+                                else
+                                    git_col="behind(${local_sha}->${remote_sha})"
+                                fi
+                            fi
                         fi
                     fi
                 fi
@@ -502,10 +566,16 @@ case "$subcmd" in
                 status_col="pending-recreate"
             elif [[ "$git_col" == behind* ]]; then
                 status_col="update-git"
+            elif [[ "$git_col" == ahead* ]]; then
+                status_col="git-ahead"
+            elif [[ "$git_col" == diverged* ]]; then
+                status_col="git-diverged"
             elif [[ "$image_col" == "update-available" ]]; then
                 status_col="update-image"
             elif [[ "$image_col" == "registry-err" ]]; then
                 status_col="registry-err"
+            elif [[ "$git_col" == no-auth* ]]; then
+                status_col="git-no-auth"
             elif [[ "$git_col" == "ls-remote-err" ]]; then
                 status_col="git-err"
             else
@@ -581,13 +651,13 @@ case "$subcmd" in
                 ;;
             deploy)
                 # INVARIANT: --ff-only refuses divergent history/merge commits on target hosts;
-                # GIT_SSH_COMMAND forces non-interactive BatchMode=yes and pins the optional deploy key.
+                # GIT_TERMINAL_PROMPT=0 and GIT_SSH_COMMAND force non-interactive BatchMode=yes.
                 if [[ -f "$GIT_DEPLOY_KEY" ]]; then
                     printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
-                    GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" pull --ff-only
                 else
-                    GIT_SSH_COMMAND="ssh -o BatchMode=yes" git_in_stack "$stack_dir" pull --ff-only
+                    git_ssh_cmd="ssh -o BatchMode=yes"
                 fi
+                GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$stack_dir" pull --ff-only
                 docker compose config --quiet
                 docker compose up -d --build
                 docker compose ps
@@ -603,9 +673,42 @@ case "$subcmd" in
         esac
         ;;
 
+    stack-sync)
+        require_writable
+        [[ ${#args[@]} -eq 4 ]] || fail "usage: stack-sync <stack> <branch> <build|pull-only>"
+        stack="${args[1]}"
+        branch="${args[2]}"
+        mode="${args[3]}"
+        validate_ident "$stack"
+        validate_ident "$branch"
+        [[ "$mode" == "build" || "$mode" == "pull-only" ]] || fail "unsupported stack-sync mode: $mode (use build or pull-only)"
+        stack_dir=$(resolve_stack_dir "$stack")
+        [[ -d "${stack_dir}/.git" ]] || fail "stack '${stack}' is not a git repository (${stack_dir})"
+
+        tmp_bundle=$(mktemp)
+        trap 'rm -f "$tmp_bundle"' EXIT
+        read_git_bundle_stdin "$tmp_bundle"
+
+        cd "$stack_dir"
+        git_in_stack "$stack_dir" bundle verify "$tmp_bundle" >/dev/null
+        # INVARIANT: refuse to sync over uncommitted local edits on the target host.
+        if [[ -n "$(git_in_stack "$stack_dir" status --porcelain)" ]]; then
+            fail "stack '${stack}' has uncommitted local changes; clean or resolve before syncing"
+        fi
+        git_in_stack "$stack_dir" fetch --no-tags "$tmp_bundle" "refs/heads/${branch}"
+        git_in_stack "$stack_dir" merge --ff-only FETCH_HEAD
+        if [[ "$mode" == "build" ]]; then
+            docker compose config --quiet
+            docker compose up -d --build
+            docker compose ps
+        else
+            git_in_stack "$stack_dir" status -sb
+        fi
+        ;;
+
     stack-bootstrap)
         require_writable
-        [[ ${#args[@]} -ge 4 ]] || fail "usage: stack-bootstrap <root> <stack> <git|compose> [repo_url]"
+        [[ ${#args[@]} -ge 4 ]] || fail "usage: stack-bootstrap <root> <stack> <git|bundle|compose> [repo_url]"
         root="${args[1]}"
         stack="${args[2]}"
         source="${args[3]}"
@@ -627,8 +730,10 @@ case "$subcmd" in
 
         bootstrap_committed=0
         tmp_compose=""
+        tmp_bundle=""
         cleanup_bootstrap() {
             [[ -n "$tmp_compose" ]] && rm -f "$tmp_compose"
+            [[ -n "$tmp_bundle" ]] && rm -f "$tmp_bundle"
             if (( ! bootstrap_committed )); then
                 rm -rf "$stack_dir"
                 if [[ -f "$STACKS_CONFIG" ]]; then
@@ -644,25 +749,34 @@ case "$subcmd" in
             git)
                 [[ ${#args[@]} -eq 5 ]] || fail "usage: stack-bootstrap <root> <stack> git <repo_url>"
                 repo_url="${args[4]}"
-                [[ "$repo_url" != -* ]] || fail "invalid repo_url: leading '-' forbidden"
-                [[ -f "$REPOS_CONFIG" ]] || fail "repos config not found ($REPOS_CONFIG)"
-                repo_allowed=0
-                while IFS= read -r prefix || [[ -n "$prefix" ]]; do
-                    [[ -z "$prefix" || "$prefix" == \#* ]] && continue
-                    if [[ "$repo_url" == "$prefix"* ]]; then
-                        repo_allowed=1
-                        break
-                    fi
-                done < "$REPOS_CONFIG"
-                (( repo_allowed )) || fail "repo_url '$repo_url' not in allowlist ($REPOS_CONFIG)"
+                require_repo_allowed "$repo_url"
 
-                # INVARIANT: GIT_SSH_COMMAND forces non-interactive BatchMode=yes and pins the optional deploy key.
+                # INVARIANT: GIT_TERMINAL_PROMPT=0 and GIT_SSH_COMMAND force non-interactive BatchMode=yes.
                 if [[ -f "$GIT_DEPLOY_KEY" ]]; then
                     printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
                 else
                     git_ssh_cmd="ssh -o BatchMode=yes"
                 fi
-                GIT_SSH_COMMAND="$git_ssh_cmd" git clone -- "$repo_url" "$stack_dir"
+                GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git clone -- "$repo_url" "$stack_dir"
+                ;;
+            bundle)
+                [[ ${#args[@]} -eq 4 || ${#args[@]} -eq 5 ]] || fail "usage: stack-bootstrap <root> <stack> bundle [repo_url]"
+                repo_url="${args[4]:-}"
+                if [[ -n "$repo_url" ]]; then
+                    [[ "$repo_url" != -* ]] || fail "invalid repo_url: leading '-' forbidden"
+                    if [[ -f "$REPOS_CONFIG" ]]; then
+                        require_repo_allowed "$repo_url"
+                    fi
+                fi
+                tmp_bundle=$(mktemp)
+                read_git_bundle_stdin "$tmp_bundle"
+                git bundle list-heads "$tmp_bundle" >/dev/null
+                git clone -- "$tmp_bundle" "$stack_dir"
+                if [[ -n "$repo_url" ]]; then
+                    git -C "$stack_dir" -c "safe.directory=${stack_dir}" remote set-url origin "$repo_url"
+                fi
+                rm -f "$tmp_bundle"
+                tmp_bundle=""
                 ;;
             compose)
                 [[ ${#args[@]} -eq 4 ]] || fail "usage: stack-bootstrap <root> <stack> compose"
@@ -687,7 +801,7 @@ case "$subcmd" in
                 tmp_compose=""
                 ;;
             *)
-                fail "unsupported stack-bootstrap source: $source (use git or compose)"
+                fail "unsupported stack-bootstrap source: $source (use git, bundle or compose)"
                 ;;
         esac
 

@@ -17,6 +17,8 @@ hosts:
     allowed_vmids: [101]
     allowed_stack_roots: [apps]
     allowed_repo_prefixes: ['git@github.com:org/']
+    stack_repos:
+      app: git@github.com:org/app.git
     role: app
     tags: [docker]
   core:
@@ -26,6 +28,8 @@ hosts:
     restart_units: [docker]
     allowed_stack_roots: [apps]
     allowed_repo_prefixes: ['git@github.com:org/']
+    stack_repos:
+      mon: git@github.com:org/mon.git
   vault:
     ssh_host: vault-ssh
     tier: sensitive
@@ -230,13 +234,13 @@ def test_annotations_and_instructions() -> None:
     tools = {t.name: t for t in run(server.mcp.list_tools())}
     read_only = (
         "list_hosts", "host_vitals", "service_triage", "service_logs",
-        "unit_status", "stack_logs", "stack_plan", "pve_status",
-        "pve_snapshot_list", "pve_notes_get", "host_network",
+        "unit_status", "stack_logs", "stack_plan", "stack_updates", "pve_status",
+        "pve_template_list", "pve_snapshot_list", "pve_notes_get", "host_network",
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
     for name in (
-        "stack_apply", "unit_restart", "pve_guest_action",
+        "stack_apply", "stack_bootstrap", "stack_sync", "unit_restart", "pve_guest_action",
         "pve_snapshot_action", "pve_notes_set", "docker_prune", "self_update",
     ):
         a = tools[name].annotations
@@ -482,3 +486,193 @@ def test_self_update(ssh) -> None:
 
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.self_update("vault", confirm=True))
+
+
+def test_run_remote_accepts_bytes_stdin(ssh) -> None:
+    cfg = server._get_host("worker")
+    raw_bytes = b"\x00\x01\xffBUNDLE"
+    assert run(server._run_remote(cfg, "stack-sync app main build", stdin_data=raw_bytes)) == "ok"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == raw_bytes
+
+
+def test_create_local_git_bundle_real_and_guards(monkeypatch, tmp_path) -> None:
+    import subprocess
+
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git_env = {
+        "PATH": "/usr/bin:/bin",
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True)
+    (repo / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:alpine\n")
+    subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True)
+
+    bundle_bytes = run(server._create_local_git_bundle(f"file://{repo}", branch="main"))
+    assert bundle_bytes.startswith(b"# v2 git bundle") or bundle_bytes.startswith(b"# v3 git bundle")
+
+    with pytest.raises(PolicyError, match="Invalid branch"):
+        run(server._create_local_git_bundle(f"file://{repo}", branch="-bad"))
+
+    # Enforce _GIT_BUNDLE_MAX_BYTES fail-closed limit.
+    monkeypatch.setattr(server, "_GIT_BUNDLE_MAX_BYTES", 10)
+    with pytest.raises(PolicyError, match="10-byte limit"):
+        run(server._create_local_git_bundle(f"file://{repo}", branch="main"))
+
+
+def test_create_local_git_bundle_mocks_env_redaction_and_timeout(monkeypatch) -> None:
+    captured_envs = []
+
+    async def fake_exec(*cmd, **kwargs):
+        captured_envs.append((list(cmd), kwargs.get("env")))
+        return FakeProc(b"", b"fatal: https://user:secret123@github.com/org/app.git failed", rc=128)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError, match="Local git command failed") as ei:
+        run(server._create_local_git_bundle("git@github.com:org/app.git", branch="main"))
+    assert "secret123" not in str(ei.value)
+    assert "https://[REDACTED]@github.com/org/app.git" in str(ei.value)
+    cmd, env = captured_envs[0]
+    assert cmd[:6] == ["git", "clone", "--bare", "--single-branch", "--branch", "main"]
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes"
+
+    # Timeout kills local git subprocess.
+    hang_proc = FakeProc(hang=True)
+    monkeypatch.setattr(server, "_SSH_BUILD_TIMEOUT_S", 0.05)
+
+    async def fake_hang(*cmd, **kwargs):
+        return hang_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_hang)
+    with pytest.raises(RuntimeError, match="timed out"):
+        run(server._create_local_git_bundle("git@github.com:org/app.git"))
+    assert hang_proc.killed
+
+
+def test_stack_bootstrap_bundle_and_stack_sync(ssh, monkeypatch) -> None:
+    bundle_calls = []
+    timeouts = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro, *args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return await orig_wait_for(coro, *args, **kwargs)
+
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        bundle_calls.append((repo_url, branch))
+        return b"FAKE_BUNDLE_BYTES"
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+
+    # stack_bootstrap(source="bundle")
+    run(
+        server.stack_bootstrap(
+            "worker",
+            "apps",
+            "myapp3",
+            "bundle",
+            repo_url="git@github.com:org/myapp3.git",
+            branch="release",
+        )
+    )
+    assert bundle_calls[-1] == ("git@github.com:org/myapp3.git", "release")
+    assert ssh["calls"][-1][-1] == "stack-bootstrap apps myapp3 bundle git@github.com:org/myapp3.git"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == b"FAKE_BUNDLE_BYTES"
+    assert timeouts[-1] == 180
+
+    # stack_sync using host.stack_repos default (repo_url omitted)
+    run(server.stack_sync("worker", "app"))
+    assert bundle_calls[-1] == ("git@github.com:org/app.git", "main")
+    assert ssh["calls"][-1][-1] == "stack-sync app main build"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == b"FAKE_BUNDLE_BYTES"
+    assert timeouts[-1] == 180
+
+    # stack_sync pull-only with custom branch and explicit repo_url
+    run(
+        server.stack_sync(
+            "worker", "app", branch="staging", repo_url="git@github.com:org/other.git", build=False
+        )
+    )
+    assert bundle_calls[-1] == ("git@github.com:org/other.git", "staging")
+    assert ssh["calls"][-1][-1] == "stack-sync app staging pull-only"
+
+    # Policy checks fail before building bundle or calling SSH.
+    before_bundles = len(bundle_calls)
+    before_ssh = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.stack_sync("core", "mon", confirm=False))
+    run(server.stack_sync("core", "mon", confirm=True))
+    assert ssh["calls"][-1][-1] == "stack-sync mon main build"
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.stack_sync("vault", "vw", confirm=True))
+    with pytest.raises(PolicyError, match="Invalid branch"):
+        run(server.stack_sync("worker", "app", branch="-bad"))
+    assert len(bundle_calls) == before_bundles + 1
+    assert len(ssh["calls"]) == before_ssh + 1
+
+
+def test_stack_updates_resolves_no_auth_locally(ssh, monkeypatch, tmp_path) -> None:
+    cfg = tmp_path / "hosts_multi.yaml"
+    cfg.write_text(
+        "hosts:\n"
+        "  worker:\n"
+        "    ssh_host: worker-ssh\n"
+        "    tier: operational\n"
+        "    allowed_stacks: [app, degraded_app, no_repo]\n"
+        "    allowed_repo_prefixes: ['git@github.com:org/']\n"
+        "    stack_repos:\n"
+        "      app: git@github.com:org/app.git\n"
+        "      degraded_app: git@github.com:org/degraded.git\n"
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+
+    remote_tsv = (
+        b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n"
+        b"app\t2/2\tno-auth(abc1234)\tin-sync\tgit-no-auth\n"
+        b"degraded_app\t1/2\tno-auth(abc1234)\tin-sync\tdegraded\n"
+        b"no_repo\t2/2\tno-auth(9999999)\tin-sync\tgit-no-auth\n"
+    )
+
+    # Case 1: app is behind, degraded_app is synced (stays degraded).
+    ssh["proc"] = FakeProc(remote_tsv)
+
+    async def fake_ls_remote(repo_url: str, ref: str = "HEAD") -> str | None:
+        if repo_url == "git@github.com:org/app.git":
+            return "def5678999999999999999999999999999999999"
+        if repo_url == "git@github.com:org/degraded.git":
+            return "abc1234999999999999999999999999999999999"
+        return None
+
+    monkeypatch.setattr(server, "_local_git_ls_remote", fake_ls_remote)
+    out = run(server.stack_updates("worker"))
+    rows = {line.split("\t")[0]: line.split("\t") for line in out.strip().splitlines()[1:]}
+    assert rows["app"] == ["app", "2/2", "behind(abc1234->def5678)", "in-sync", "update-git"]
+    assert rows["degraded_app"] == ["degraded_app", "1/2", "synced", "in-sync", "degraded"]
+    assert rows["no_repo"] == ["no_repo", "2/2", "no-auth(9999999)", "in-sync", "git-no-auth"]
+
+    # Case 2: app synced & local ls-remote failing degrades gracefully.
+    ssh["proc"] = FakeProc(
+        b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t2/2\tno-auth(abc1234)\tin-sync\tgit-no-auth\n"
+    )
+
+    async def fake_ls_remote_sync(repo_url: str, ref: str = "HEAD") -> str | None:
+        return "abc1234999999999999999999999999999999999"
+
+    monkeypatch.setattr(server, "_local_git_ls_remote", fake_ls_remote_sync)
+    assert run(server.stack_updates("worker")).strip().splitlines()[1] == "app\t2/2\tsynced\tin-sync\tok"
+
+    async def fake_ls_remote_fail(repo_url: str, ref: str = "HEAD") -> str | None:
+        return None
+
+    monkeypatch.setattr(server, "_local_git_ls_remote", fake_ls_remote_fail)
+    row_fail = run(server.stack_updates("worker")).strip().splitlines()[1]
+    assert row_fail == "app\t2/2\tno-auth(abc1234)\tin-sync\tgit-no-auth"
