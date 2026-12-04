@@ -98,6 +98,7 @@ deploy/update-all.sh --targets deploy/targets.conf
 | Variable | Description | Default | Required |
 |---|---|---|---|
 | `INFRA_AGENT_HOSTS` | Path to the YAML host inventory and tier policy file | `hosts.yaml` | No |
+| `INFRA_AGENT_MODE` | Global operation mode: `observer` (read-only), `supervised` (require `confirm=True` on all mutations), `standard` (per-tier defaults), `autonomous` (auto-registers bootstrapped stacks while preserving `[P0]` guardrails) | `standard` | No |
 | `INFRA_AGENT_MAX_OUTPUT_CHARS` | Maximum character length returned per remote command before truncation | `32000` | No |
 
 ### Host Inventory (`hosts.yaml`)

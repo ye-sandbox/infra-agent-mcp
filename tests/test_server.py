@@ -676,3 +676,23 @@ def test_stack_updates_resolves_no_auth_locally(ssh, monkeypatch, tmp_path) -> N
     monkeypatch.setattr(server, "_local_git_ls_remote", fake_ls_remote_fail)
     row_fail = run(server.stack_updates("worker")).strip().splitlines()[1]
     assert row_fail == "app\t2/2\tno-auth(abc1234)\tin-sync\tgit-no-auth"
+
+
+def test_list_hosts_exposes_operation_mode_and_observer_blocks_mutations(ssh, monkeypatch) -> None:
+    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
+    assert all(h["operation_mode"] == "standard" for h in run(server.list_hosts()))
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    assert all(h["operation_mode"] == "supervised" for h in run(server.list_hosts()))
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    assert all(h["operation_mode"] == "observer" for h in run(server.list_hosts()))
+    assert run(server.host_vitals("worker")) == "ok"
+    before_calls = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="observer"):
+        run(server.stack_apply("worker", "app", "restart"))
+    with pytest.raises(PolicyError, match="observer"):
+        run(server.unit_restart("worker", "caddy"))
+    with pytest.raises(PolicyError, match="observer"):
+        run(server.docker_prune("worker"))
+    assert len(ssh["calls"]) == before_calls

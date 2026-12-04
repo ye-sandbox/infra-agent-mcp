@@ -25,6 +25,7 @@ from infra_agent_mcp.policy import (
     check_stack_bootstrap,
     check_stack_sync,
     check_unit_restart,
+    get_operation_mode,
     load_hosts,
     redact_secrets,
     validate_identifier,
@@ -43,6 +44,8 @@ Tiers:
 - operational: stack_apply, unit_restart and docker_prune allowed on allowlisted stacks/units.
 - critical: same, but mutations require confirm=True (only after stack_plan / logs review).
 - sensitive: read-only; all mutations are refused.
+Global mode (INFRA_AGENT_MODE): observer (read-only), supervised (always confirm=True),
+standard (default), autonomous (auto-registers bootstrapped stacks).
 Errors list the valid options; correct the call instead of retrying unchanged.
 """
 
@@ -292,12 +295,14 @@ def _require_stack(cfg: HostConfig, stack: str) -> None:
 
 @mcp.tool(annotations=_READ)
 async def list_hosts() -> list[dict[str, object]]:
-    """List configured infrastructure hosts, their permission tiers and allowlists."""
+    """List configured infrastructure hosts, their permission tiers, operation mode and allowlists."""
+    mode = get_operation_mode()
     hosts = load_hosts(_DEFAULT_CONFIG)
     return [
         {
             "name": h.name,
             "tier": h.tier,
+            "operation_mode": mode,
             "allowed_stacks": list(h.allowed_stacks),
             "allowed_units": list(h.allowed_units),
             "allowed_containers": list(h.allowed_containers),

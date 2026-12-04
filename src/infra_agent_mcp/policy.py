@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Literal
 import yaml
 
 Tier = Literal["operational", "critical", "sensitive"]
+OperationMode = Literal["observer", "supervised", "standard", "autonomous"]
+_VALID_OPERATION_MODES = ("observer", "supervised", "standard", "autonomous")
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
 
@@ -53,6 +56,57 @@ _GIT_BUNDLE_MAX_BYTES = 52_428_800
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
+
+
+def get_operation_mode() -> OperationMode:
+    """Return the validated global operation mode from INFRA_AGENT_MODE (default 'standard')."""
+    raw = os.environ.get("INFRA_AGENT_MODE", "").strip().lower()
+    if not raw:
+        return "standard"
+    if raw not in _VALID_OPERATION_MODES:
+        allowed = ", ".join(_VALID_OPERATION_MODES)
+        raise PolicyError(f"Invalid INFRA_AGENT_MODE '{raw}' (expected one of: {allowed}).")
+    return raw  # type: ignore[return-value]
+
+
+def _check_writable(host: HostConfig, action_label: str) -> OperationMode:
+    """Fail closed if host is sensitive or global operation mode is observer."""
+    mode = get_operation_mode()
+    # INVARIANT: sensitive tier and observer mode are strictly read-only and never relaxed.
+    if host.tier == "sensitive":
+        raise PolicyError(f"Host '{host.name}' is tier 'sensitive': {action_label} is disabled.")
+    if mode == "observer":
+        raise PolicyError(
+            f"Operation mode 'observer' is read-only: {action_label} on host '{host.name}' is disabled."
+        )
+    return mode
+
+
+def _require_confirm(
+    host: HostConfig,
+    mode: OperationMode,
+    action_label: str,
+    confirm: bool,
+    *,
+    always_confirm: bool = False,
+    review_hint: str = "",
+) -> None:
+    """Enforce confirmation rules for critical hosts, supervised mode, and high-risk actions."""
+    if confirm:
+        return
+    if always_confirm:
+        raise PolicyError(
+            f"{action_label} on tier '{host.tier}' host '{host.name}' requires confirm=True{review_hint}."
+        )
+    if host.tier == "critical":
+        raise PolicyError(
+            f"Host '{host.name}' is tier 'critical': pass confirm=True{review_hint}."
+        )
+    if mode == "supervised":
+        raise PolicyError(
+            f"Operation mode 'supervised' requires confirm=True on tier '{host.tier}' "
+            f"host '{host.name}'{review_hint}."
+        )
 
 
 @dataclass(frozen=True)
@@ -233,17 +287,14 @@ _STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build",
 
 
 def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) -> None:
-    """Enforce per-tier mutation policy before dispatching stack-apply."""
+    """Enforce per-tier and global operation mode policy before dispatching stack-apply."""
     validate_identifier(stack, "stack")
     if action not in _STACK_APPLY_ACTIONS:
         raise PolicyError(
             f"Unsupported stack action: '{action}' "
             "(use pull, up, restart, pull-up, build, up-build, deploy or down)."
         )
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': stack mutations are disabled."
-        )
+    mode = _check_writable(host, "stack mutations")
     if stack not in host.allowed_stacks:
         allowed = ", ".join(host.allowed_stacks) or "none configured"
         raise PolicyError(
@@ -251,15 +302,14 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
         )
     # INVARIANT: `down` tears down running containers and networks (though never volumes),
     # so it requires confirm=True on every non-sensitive tier, including operational.
-    if (host.tier == "critical" or action == "down") and not confirm:
-        if action == "down":
-            raise PolicyError(
-                f"Stack action 'down' on tier '{host.tier}' host '{host.name}' requires "
-                "confirm=True after running stack_plan."
-            )
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
-        )
+    _require_confirm(
+        host,
+        mode,
+        "Stack action 'down'" if action == "down" else f"Stack action '{action}'",
+        confirm,
+        always_confirm=(action == "down"),
+        review_hint=" after running stack_plan",
+    )
 
 
 def check_stack_bootstrap(
@@ -279,10 +329,7 @@ def check_stack_bootstrap(
         raise PolicyError(
             f"Unsupported bootstrap source: '{source}' (use git, bundle or compose)."
         )
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': stack bootstrap is disabled."
-        )
+    mode = _check_writable(host, "stack bootstrap")
     if root not in host.allowed_stack_roots:
         allowed = ", ".join(host.allowed_stack_roots) or "none configured"
         raise PolicyError(
@@ -307,10 +354,7 @@ def check_stack_bootstrap(
             raise PolicyError(
                 "compose_yaml appears to contain secrets or credentials; use .env on the host instead."
             )
-    if host.tier == "critical" and not confirm:
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True to bootstrap stack '{stack}'."
-        )
+    _require_confirm(host, mode, f"Bootstrap stack '{stack}'", confirm)
 
 
 def check_stack_sync(
@@ -323,10 +367,7 @@ def check_stack_sync(
     """Enforce per-tier policy, stack allowlist, and repo prefix allowlist before stack-sync."""
     validate_identifier(stack, "stack")
     validate_identifier(branch, "branch")
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': stack sync is disabled."
-        )
+    mode = _check_writable(host, "stack sync")
     if stack not in host.allowed_stacks:
         allowed = ", ".join(host.allowed_stacks) or "none configured"
         raise PolicyError(
@@ -339,63 +380,66 @@ def check_stack_sync(
             f"for host '{host.name}'."
         )
     _validate_repo_url(host.name, effective_repo, host.allowed_repo_prefixes)
-    if host.tier == "critical" and not confirm:
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True after running stack_plan."
-        )
+    _require_confirm(
+        host,
+        mode,
+        f"Stack sync '{stack}'",
+        confirm,
+        review_hint=" after running stack_plan",
+    )
     return effective_repo
 
 
 def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
-    """Enforce per-tier policy for systemd unit restarts."""
+    """Enforce per-tier and global operation mode policy for systemd unit restarts."""
     validate_identifier(unit, "unit")
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': unit restarts are disabled."
-        )
+    mode = _check_writable(host, "unit restarts")
     if unit not in host.restart_units:
         allowed = ", ".join(host.restart_units) or "none configured"
         raise PolicyError(
             f"Unit '{unit}' is not in restart_units for host '{host.name}' (allowed: {allowed})."
         )
-    if host.tier == "critical" and not confirm:
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing service_logs."
-        )
+    _require_confirm(
+        host,
+        mode,
+        f"Unit restart '{unit}'",
+        confirm,
+        review_hint=" after reviewing service_logs",
+    )
 
 
 def check_docker_prune(host: HostConfig, confirm: bool) -> None:
-    """Enforce per-tier policy for pruning dangling images and build cache."""
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': docker prune is disabled."
-        )
-    if host.tier == "critical" and not confirm:
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing host_vitals."
-        )
+    """Enforce per-tier and global operation mode policy for pruning dangling images and build cache."""
+    mode = _check_writable(host, "docker prune")
+    _require_confirm(
+        host,
+        mode,
+        "Docker prune",
+        confirm,
+        review_hint=" after reviewing host_vitals",
+    )
 
 
 def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bool) -> None:
-    """Enforce per-tier policy for Proxmox guest start/stop/reboot."""
+    """Enforce per-tier and global operation mode policy for Proxmox guest start/stop/reboot."""
     if action not in ("start", "stop", "reboot"):
         raise PolicyError(f"Unsupported guest action: '{action}' (use start, stop or reboot).")
     validate_vmid(vmid)
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': guest actions are disabled."
-        )
+    mode = _check_writable(host, "guest actions")
     if vmid not in host.allowed_vmids:
         allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
         raise PolicyError(
             f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
         )
     # INVARIANT: stop/reboot interrupt running workloads, so they need confirm even on operational.
-    if (host.tier == "critical" or action != "start") and not confirm:
-        raise PolicyError(
-            f"Guest action '{action}' on tier '{host.tier}' host '{host.name}' requires "
-            "confirm=True after reviewing pve_status."
-        )
+    _require_confirm(
+        host,
+        mode,
+        f"Guest action '{action}'",
+        confirm,
+        always_confirm=(action != "start"),
+        review_hint=" after reviewing pve_status",
+    )
 
 
 def check_pve_snapshot_action(
@@ -412,10 +456,7 @@ def check_pve_snapshot_action(
         )
     validate_vmid(vmid)
     validate_snapshot_name(name)
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': snapshot mutations are disabled."
-        )
+    mode = _check_writable(host, "snapshot mutations")
     if vmid not in host.allowed_vmids:
         allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
         raise PolicyError(
@@ -431,20 +472,20 @@ def check_pve_snapshot_action(
     # INVARIANT: rollback overwrites live guest state and delete removes recovery points,
     # so both require confirm=True on every tier; create is direct on operational and
     # requires confirm=True on critical.
-    if (host.tier == "critical" or action != "create") and not confirm:
-        raise PolicyError(
-            f"Snapshot action '{action}' on tier '{host.tier}' host '{host.name}' requires "
-            "confirm=True after reviewing pve_snapshot_list."
-        )
+    _require_confirm(
+        host,
+        mode,
+        f"Snapshot action '{action}'",
+        confirm,
+        always_confirm=(action != "create"),
+        review_hint=" after reviewing pve_snapshot_list",
+    )
 
 
 def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) -> None:
     """Enforce per-tier policy, byte cap, and fail-closed secret check for Proxmox VM notes."""
     validate_vmid(vmid)
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': VM notes mutations are disabled."
-        )
+    mode = _check_writable(host, "VM notes mutations")
     if vmid not in host.allowed_vmids:
         allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
         raise PolicyError(
@@ -463,24 +504,21 @@ def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) 
         raise PolicyError(
             "Notes payload appears to contain secrets or credentials; scrub before writing to Proxmox."
         )
-    if host.tier == "critical" and not confirm:
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True after reviewing pve_notes_get."
-        )
+    _require_confirm(
+        host,
+        mode,
+        "VM notes update",
+        confirm,
+        review_hint=" after reviewing pve_notes_get",
+    )
 
 
 def check_self_update(host: HostConfig, confirm: bool) -> None:
     """Enforce per-tier policy and confirmation for updating remote infra-agent-ctl."""
-    if host.tier == "sensitive":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'sensitive': self-update is disabled."
-        )
+    mode = _check_writable(host, "self-update")
     # INVARIANT: replacing the ForceCommand dispatcher binary is a control-plane mutation;
     # require explicit confirm=True on every writable tier.
-    if not confirm:
-        raise PolicyError(
-            f"self_update on tier '{host.tier}' host '{host.name}' requires confirm=True."
-        )
+    _require_confirm(host, mode, "self_update", confirm, always_confirm=True)
 
 
 def redact_secrets(text: str) -> str:

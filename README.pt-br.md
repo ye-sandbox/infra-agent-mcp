@@ -83,6 +83,7 @@ echo readonly | sudo tee /etc/infra-agent-ctl/mode
 | Variável | Descrição | Padrão | Obrigatória |
 |---|---|---|---|
 | `INFRA_AGENT_HOSTS` | Caminho para o arquivo YAML de inventário e políticas de hosts | `hosts.yaml` | Não |
+| `INFRA_AGENT_MODE` | Modo de operação global: `observer` (somente leitura), `supervised` (exige `confirm=True` em toda mutação), `standard` (padrão por tier), `autonomous` (auto-registra stacks após bootstrap preservando guardrails `[P0]`) | `standard` | Não |
 | `INFRA_AGENT_MAX_OUTPUT_CHARS` | Limite máximo de caracteres retornados por comando remoto antes do truncamento | `32000` | Não |
 
 ### Inventário de Hosts (`hosts.yaml`)

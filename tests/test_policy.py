@@ -589,3 +589,100 @@ def test_check_stack_bootstrap_bundle_and_sync_policy() -> None:
         check_stack_sync(mk("operational"), "app", repo_url="https://evil.com/org/app.git")
     with pytest.raises(PolicyError, match="Invalid branch"):
         check_stack_sync(mk("operational"), "app", branch="../main")
+
+
+def test_operation_mode_validation(monkeypatch) -> None:
+    from infra_agent_mcp.policy import get_operation_mode
+
+    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
+    assert get_operation_mode() == "standard"
+    monkeypatch.setenv("INFRA_AGENT_MODE", "")
+    assert get_operation_mode() == "standard"
+    monkeypatch.setenv("INFRA_AGENT_MODE", "  SUPERVISED ")
+    assert get_operation_mode() == "supervised"
+    for valid in ("observer", "supervised", "standard", "autonomous"):
+        monkeypatch.setenv("INFRA_AGENT_MODE", valid)
+        assert get_operation_mode() == valid
+    monkeypatch.setenv("INFRA_AGENT_MODE", "yolo")
+    with pytest.raises(PolicyError, match="Invalid INFRA_AGENT_MODE"):
+        get_operation_mode()
+
+
+def test_operation_mode_observer_and_supervised_and_autonomous(monkeypatch) -> None:
+    op = HostConfig(
+        name="worker",
+        ssh_host="worker-ssh",
+        tier="operational",
+        allowed_stacks=("app",),
+        restart_units=("caddy",),
+        allowed_vmids=(101,),
+        allowed_stack_roots=("apps",),
+        allowed_repo_prefixes=("https://github.com/org/",),
+        stack_repos={"app": "https://github.com/org/app.git"},
+    )
+    crit = HostConfig(
+        name="core",
+        ssh_host="core-ssh",
+        tier="critical",
+        allowed_stacks=("app",),
+        restart_units=("caddy",),
+        allowed_vmids=(101,),
+        allowed_stack_roots=("apps",),
+        allowed_repo_prefixes=("https://github.com/org/",),
+        stack_repos={"app": "https://github.com/org/app.git"},
+    )
+    sens = HostConfig(name="vault", ssh_host="vault-ssh", tier="sensitive")
+
+    # observer: blocks all mutations even on operational with confirm=True
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    for fn in (
+        lambda: check_stack_apply(op, "app", "restart", confirm=True),
+        lambda: check_stack_bootstrap(
+            op, "apps", "new", "compose", compose_yaml="services: {}", confirm=True
+        ),
+        lambda: check_stack_sync(op, "app", confirm=True),
+        lambda: check_unit_restart(op, "caddy", confirm=True),
+        lambda: check_docker_prune(op, confirm=True),
+        lambda: check_pve_guest_action(op, 101, "start", confirm=True),
+        lambda: check_pve_snapshot_action(op, 101, "create", "agent-pre", confirm=True),
+        lambda: check_pve_notes_set(op, 101, "ok", confirm=True),
+        lambda: check_self_update(op, confirm=True),
+    ):
+        with pytest.raises(PolicyError, match="observer"):
+            fn()
+
+    # supervised: requires confirm=True even on operational; sensitive stays denied
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    for fn in (
+        lambda: check_stack_apply(op, "app", "restart", confirm=False),
+        lambda: check_stack_bootstrap(
+            op, "apps", "new", "compose", compose_yaml="services: {}", confirm=False
+        ),
+        lambda: check_stack_sync(op, "app", confirm=False),
+        lambda: check_unit_restart(op, "caddy", confirm=False),
+        lambda: check_docker_prune(op, confirm=False),
+        lambda: check_pve_guest_action(op, 101, "start", confirm=False),
+        lambda: check_pve_snapshot_action(op, 101, "create", "agent-pre", confirm=False),
+        lambda: check_pve_notes_set(op, 101, "ok", confirm=False),
+    ):
+        with pytest.raises(PolicyError, match="confirm=True"):
+            fn()
+    check_stack_apply(op, "app", "restart", confirm=True)
+    check_stack_sync(op, "app", confirm=True)
+    check_unit_restart(op, "caddy", confirm=True)
+    check_docker_prune(op, confirm=True)
+    check_pve_guest_action(op, 101, "start", confirm=True)
+    check_pve_snapshot_action(op, 101, "create", "agent-pre", confirm=True)
+    check_pve_notes_set(op, 101, "ok", confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_docker_prune(sens, confirm=True)
+
+    # autonomous: preserves P0 guardrails (sensitive, critical confirm, allowlists, redaction)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "autonomous")
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_docker_prune(sens, confirm=True)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_apply(crit, "app", "restart", confirm=False)
+    with pytest.raises(PolicyError, match="allowed_stacks"):
+        check_stack_apply(op, "other", "restart", confirm=True)
+    check_stack_apply(op, "app", "restart", confirm=False)
