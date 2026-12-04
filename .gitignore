@@ -8,6 +8,7 @@ build/
 *.egg-info/
 .env
 hosts.yaml
+hosts.generated.yaml
 deploy/targets.conf
 deploy/targets.txt
 profiles/*.md

@@ -686,3 +686,66 @@ def test_operation_mode_observer_and_supervised_and_autonomous(monkeypatch) -> N
     with pytest.raises(PolicyError, match="allowed_stacks"):
         check_stack_apply(op, "other", "restart", confirm=True)
     check_stack_apply(op, "app", "restart", confirm=False)
+
+
+def test_load_hosts_merges_generated_satellite_and_enforces_invariants(tmp_path) -> None:
+    from infra_agent_mcp.policy import generated_hosts_path, register_bootstrapped_stack
+
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        "hosts:\n"
+        "  worker:\n"
+        "    ssh_host: worker-ssh\n"
+        "    tier: operational\n"
+        "    allowed_stacks: [app]\n"
+        "    allowed_stack_roots: [apps]\n"
+        "    allowed_repo_prefixes: ['https://github.com/org/']\n"
+        "    stack_repos:\n"
+        "      app: https://github.com/org/app.git\n"
+        "  vault:\n"
+        "    ssh_host: vault-ssh\n"
+        "    tier: sensitive\n"
+    )
+    sat = generated_hosts_path(cfg)
+    sat.write_text(
+        "hosts:\n"
+        "  worker:\n"
+        "    allowed_stacks: [api, app]\n"
+        "    stack_repos:\n"
+        "      app: https://github.com/org/override.git\n"
+        "      api: https://github.com/org/api.git\n"
+    )
+    hosts = load_hosts(cfg)
+    assert hosts["worker"].allowed_stacks == ("app", "api")
+    assert hosts["worker"].stack_repos == {
+        "app": "https://github.com/org/app.git",
+        "api": "https://github.com/org/api.git",
+    }
+
+    # Protected fields in satellite file must fail closed.
+    for bad_field in (
+        "tier: operational",
+        "ssh_host: evil-ssh",
+        "allowed_stack_roots: [root2]",
+        "allowed_repo_prefixes: ['https://evil.com/']",
+    ):
+        sat.write_text(f"hosts:\n  worker:\n    {bad_field}\n")
+        with pytest.raises(PolicyError, match="protected fields"):
+            load_hosts(cfg)
+
+    # Satellite additions to sensitive hosts must fail closed.
+    sat.write_text("hosts:\n  vault:\n    allowed_stacks: [secretapp]\n")
+    with pytest.raises(PolicyError, match="sensitive"):
+        load_hosts(cfg)
+
+    sat.unlink()
+    assert register_bootstrapped_stack(
+        cfg, "worker", "web", repo_url="https://github.com/org/web.git"
+    )
+    assert not register_bootstrapped_stack(
+        cfg, "worker", "web", repo_url="https://github.com/org/web.git"
+    )
+    assert not register_bootstrapped_stack(cfg, "vault", "nope")
+    hosts2 = load_hosts(cfg)
+    assert "web" in hosts2["worker"].allowed_stacks
+    assert hosts2["worker"].stack_repos["web"] == "https://github.com/org/web.git"

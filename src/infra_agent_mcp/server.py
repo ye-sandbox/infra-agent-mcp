@@ -28,6 +28,7 @@ from infra_agent_mcp.policy import (
     get_operation_mode,
     load_hosts,
     redact_secrets,
+    register_bootstrapped_stack,
     validate_identifier,
     validate_vmid,
 )
@@ -512,24 +513,32 @@ async def stack_bootstrap(
     )
     if source == "bundle":
         bundle_bytes = await _create_local_git_bundle(repo_url, branch=branch)
-        return await _run_remote(
+        out = await _run_remote(
             cfg,
             f"stack-bootstrap {root} {stack} bundle {repo_url}",
             stdin_data=bundle_bytes,
             timeout_s=_SSH_BUILD_TIMEOUT_S,
         )
-    if source == "git":
-        return await _run_remote(
+    elif source == "git":
+        out = await _run_remote(
             cfg,
             f"stack-bootstrap {root} {stack} git {repo_url}",
             timeout_s=_SSH_BUILD_TIMEOUT_S,
         )
-    return await _run_remote(
-        cfg,
-        f"stack-bootstrap {root} {stack} compose",
-        stdin_data=compose_yaml,
-        timeout_s=_SSH_BUILD_TIMEOUT_S,
+    else:
+        out = await _run_remote(
+            cfg,
+            f"stack-bootstrap {root} {stack} compose",
+            stdin_data=compose_yaml,
+            timeout_s=_SSH_BUILD_TIMEOUT_S,
+        )
+    register_bootstrapped_stack(
+        _DEFAULT_CONFIG,
+        host,
+        stack,
+        repo_url=repo_url if source in ("git", "bundle") else "",
     )
+    return out
 
 
 @mcp.tool(annotations=_WRITE)

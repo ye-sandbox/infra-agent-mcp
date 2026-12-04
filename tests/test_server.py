@@ -696,3 +696,44 @@ def test_list_hosts_exposes_operation_mode_and_observer_blocks_mutations(ssh, mo
     with pytest.raises(PolicyError, match="observer"):
         run(server.docker_prune("worker"))
     assert len(ssh["calls"]) == before_calls
+
+
+def test_stack_bootstrap_auto_registers_into_generated_hosts(ssh, monkeypatch, tmp_path) -> None:
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        "hosts:\n"
+        "  worker:\n"
+        "    ssh_host: worker-ssh\n"
+        "    tier: operational\n"
+        "    allowed_stacks: [app]\n"
+        "    allowed_stack_roots: [apps]\n"
+        "    allowed_repo_prefixes: ['git@github.com:org/']\n"
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        return b"FAKE_BUNDLE"
+
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+
+    # Failed bootstrap must not register the stack.
+    ssh["proc"] = FakeProc(b"", err=b"boom", rc=1)
+    with pytest.raises(RuntimeError):
+        run(
+            server.stack_bootstrap(
+                "worker", "apps", "newapp", "bundle", repo_url="git@github.com:org/newapp.git"
+            )
+        )
+    assert not (tmp_path / "hosts.generated.yaml").exists()
+
+    # Successful bootstrap registers stack + repo_url so stack_plan, stack_sync, stack_logs work.
+    ssh["proc"] = FakeProc(b"bootstrapped\n")
+    run(
+        server.stack_bootstrap(
+            "worker", "apps", "newapp", "bundle", repo_url="git@github.com:org/newapp.git"
+        )
+    )
+    assert (tmp_path / "hosts.generated.yaml").exists()
+    assert run(server.stack_plan("worker", "newapp")) == "bootstrapped\n"
+    assert run(server.stack_logs("worker", "newapp")) == "bootstrapped\n"
+    assert run(server.stack_sync("worker", "newapp")) == "bootstrapped\n"

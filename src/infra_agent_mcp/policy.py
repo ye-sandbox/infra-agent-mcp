@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+import tempfile
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -194,8 +195,68 @@ def _parse_vmids(host: str, raw: object) -> tuple[int, ...]:
     return tuple(vmids)
 
 
+_SATELLITE_ALLOWED_KEYS = frozenset({"allowed_stacks", "stack_repos"})
+
+
+def generated_hosts_path(config_path: Path) -> Path:
+    """Return the path to the gitignored satellite inventory alongside config_path."""
+    return config_path.with_name("hosts.generated.yaml")
+
+
+def _merge_generated_hosts(hosts: dict[str, HostConfig], sat_path: Path) -> dict[str, HostConfig]:
+    """Perform an additive-only merge of allowed_stacks and stack_repos from hosts.generated.yaml."""
+    if not sat_path.exists():
+        return hosts
+    sat_raw = yaml.safe_load(sat_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(sat_raw, dict):
+        raise PolicyError(f"Satellite inventory '{sat_path}' must be a YAML mapping.")
+    sat_hosts = sat_raw.get("hosts", {})
+    if not isinstance(sat_hosts, dict):
+        raise PolicyError(f"Satellite inventory '{sat_path}': 'hosts' must be a mapping.")
+
+    for name, sat_cfg in sat_hosts.items():
+        if name not in hosts:
+            continue
+        if sat_cfg is None:
+            continue
+        if not isinstance(sat_cfg, dict):
+            raise PolicyError(f"Satellite host '{name}': entry must be a mapping.")
+        forbidden_keys = set(sat_cfg) - _SATELLITE_ALLOWED_KEYS
+        if forbidden_keys:
+            bad = ", ".join(sorted(forbidden_keys))
+            raise PolicyError(
+                f"Satellite host '{name}' cannot modify protected fields ({bad}); "
+                "only allowed_stacks and stack_repos are permitted."
+            )
+        host = hosts[name]
+        raw_stacks = sat_cfg.get("allowed_stacks")
+        if raw_stacks is not None and not isinstance(raw_stacks, list):
+            raise PolicyError(f"Satellite host '{name}': allowed_stacks must be a list.")
+        sat_stacks: list[str] = []
+        for s in raw_stacks or ():
+            if not isinstance(s, str):
+                raise PolicyError(f"Satellite host '{name}': allowed_stacks entries must be strings.")
+            validate_identifier(s, "stack")
+            sat_stacks.append(s)
+
+        if host.tier == "sensitive" and (sat_stacks or sat_cfg.get("stack_repos")):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): "
+                "hosts.generated.yaml cannot add stacks or repos."
+            )
+
+        merged_stacks = tuple(dict.fromkeys([*host.allowed_stacks, *sat_stacks]))
+        sat_repos = _parse_stack_repos(
+            name, sat_cfg.get("stack_repos"), merged_stacks, host.allowed_repo_prefixes
+        )
+        # INVARIANT: additive-only merge — primary hosts.yaml entries take precedence on conflict.
+        merged_repos = {**sat_repos, **host.stack_repos}
+        hosts[name] = replace(host, allowed_stacks=merged_stacks, stack_repos=merged_repos)
+    return hosts
+
+
 def load_hosts(config_path: Path) -> dict[str, HostConfig]:
-    """Load host inventory and policies from a YAML file."""
+    """Load host inventory and policies from a YAML file, merging hosts.generated.yaml."""
     if not config_path.exists():
         raise FileNotFoundError(f"Hosts config not found: {config_path}")
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
@@ -255,7 +316,71 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
-    return hosts
+    return _merge_generated_hosts(hosts, generated_hosts_path(config_path))
+
+
+def register_bootstrapped_stack(
+    config_path: Path,
+    host_name: str,
+    stack: str,
+    repo_url: str = "",
+) -> bool:
+    """Persist a newly bootstrapped stack (and optional repo_url) into hosts.generated.yaml."""
+    validate_identifier(stack, "stack")
+    if get_operation_mode() == "observer":
+        return False
+    hosts = load_hosts(config_path)
+    if host_name not in hosts or hosts[host_name].tier == "sensitive":
+        return False
+    host = hosts[host_name]
+    if repo_url:
+        _validate_repo_url(host_name, repo_url, host.allowed_repo_prefixes)
+
+    sat_path = generated_hosts_path(config_path)
+    sat_data: dict[str, object] = {}
+    if sat_path.exists():
+        loaded = yaml.safe_load(sat_path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            sat_data = loaded
+    sat_hosts = sat_data.setdefault("hosts", {})
+    if not isinstance(sat_hosts, dict):
+        sat_hosts = {}
+        sat_data["hosts"] = sat_hosts
+    entry = sat_hosts.setdefault(host_name, {})
+    if not isinstance(entry, dict):
+        entry = {}
+        sat_hosts[host_name] = entry
+
+    stacks_list = list(entry.get("allowed_stacks") or ())
+    changed = False
+    if stack not in host.allowed_stacks and stack not in stacks_list:
+        stacks_list.append(stack)
+        entry["allowed_stacks"] = stacks_list
+        changed = True
+
+    if repo_url:
+        repos_map = dict(entry.get("stack_repos") or {})
+        if stack not in host.stack_repos and stack not in repos_map:
+            repos_map[stack] = repo_url
+            entry["stack_repos"] = repos_map
+            changed = True
+
+    if not changed:
+        return False
+
+    rendered = yaml.safe_dump(sat_data, sort_keys=False)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=sat_path.parent,
+        prefix=".hosts.generated.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(rendered)
+        tmp_name = tmp.name
+    os.replace(tmp_name, sat_path)
+    return True
 
 
 def validate_identifier(value: str, label: str = "identifier") -> str:
