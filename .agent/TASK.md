@@ -15,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [14.1] | Standardize zero-key-on-VM git-bundle and GHCR deployment workflows | `6be1715` | 2026-12-03 |
 | [13.2] | Scaffold OpenTofu (`bpg/proxmox`) and cloud-init provisioning in `iac/proxmox/` | `6c413b8` | 2026-12-03 |
 | [13.1] | Add read-only `pve_template_list` (and remote `pve-template-list`) for Proxmox template & storage inspection | `3463627` | 2026-12-03 |
 | [12.1] | Add scoped `self_update` / `self-update` from pinned GitHub raw URL | `e512480` | 2026-12-03 |
