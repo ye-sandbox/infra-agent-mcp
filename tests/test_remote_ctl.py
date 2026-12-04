@@ -1354,3 +1354,37 @@ def test_git_terminal_prompt_disabled_in_deploy_and_bootstrap(env, tmp_path) -> 
     )
     assert r_boot.returncode == 0
     assert "|PROMPT=0" in log_boot
+
+
+def test_stack_env_set_atomic_0600_and_validation(env, tmp_path) -> None:
+    sample_val = "super_secret_value_xyz"
+    payload = f"# header\nDB_PASS={sample_val}\nAPI_KEY=abc=123\n"
+    r = _call_bootstrap(env, "stack-env-set app", stdin_bytes=payload.encode("utf-8"))[0]
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().splitlines() == ["DB_PASS=[SET]", "API_KEY=[SET]"]
+    assert sample_val not in r.stdout
+
+    dot_env = tmp_path / "stacks" / "app" / ".env"
+    assert dot_env.read_text() == payload
+    assert (dot_env.stat().st_mode & 0o777) == 0o600
+
+    # Reject invalid syntax, empty payload, NUL bytes, oversized payload, and readonly mode.
+    r_bad = _call_bootstrap(env, "stack-env-set app", stdin_bytes=b"NOT_VALID_LINE\n")[0]
+    assert r_bad.returncode != 0
+    assert "DENIED:" in r_bad.stderr
+
+    r_empty = _call_bootstrap(env, "stack-env-set app", stdin_bytes=b"")[0]
+    assert r_empty.returncode != 0
+
+    r_nul = _call_bootstrap(env, "stack-env-set app", stdin_bytes=b"A=1\x00\n")[0]
+    assert r_nul.returncode != 0
+    assert "NUL" in r_nul.stderr
+
+    r_big = _call_bootstrap(env, "stack-env-set app", stdin_bytes=b"A=" + b"x" * 65537)[0]
+    assert r_big.returncode != 0
+    assert "65536" in r_big.stderr
+
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro = _call_bootstrap(env, "stack-env-set app", stdin_bytes=payload.encode("utf-8"))[0]
+    assert r_ro.returncode != 0
+    assert "readonly" in r_ro.stderr

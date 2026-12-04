@@ -737,3 +737,23 @@ def test_stack_bootstrap_auto_registers_into_generated_hosts(ssh, monkeypatch, t
     assert run(server.stack_plan("worker", "newapp")) == "bootstrapped\n"
     assert run(server.stack_logs("worker", "newapp")) == "bootstrapped\n"
     assert run(server.stack_sync("worker", "newapp")) == "bootstrapped\n"
+
+
+def test_stack_env_set_blind_pipes_and_never_returns_secrets(ssh, tmp_path) -> None:
+    env_file = tmp_path / "app.env"
+    sample_val = "s3cr3t_t0k3n_do_not_echo"
+    env_file.write_text(f"# prod secrets\nAPI_TOKEN={sample_val}\nDB_HOST=localhost\n")
+
+    out = run(server.stack_env_set("worker", "app", str(env_file)))
+    assert out == "API_TOKEN=[SET]\nDB_HOST=[SET]"
+    assert sample_val not in out
+    assert ssh["calls"][-1][-1] == "stack-env-set app"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == env_file.read_bytes()
+
+    before = len(ssh["calls"])
+    with pytest.raises(PolicyError, match="confirm=True"):
+        run(server.stack_env_set("core", "mon", str(env_file), confirm=False))
+    with pytest.raises(PolicyError, match="not found"):
+        run(server.stack_env_set("worker", "app", str(tmp_path / "missing.env")))
+    assert len(ssh["calls"]) == before

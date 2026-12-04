@@ -13,6 +13,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from infra_agent_mcp.policy import (
+    _ENV_FILE_MAX_BYTES,
     _GIT_BUNDLE_MAX_BYTES,
     HostConfig,
     PolicyError,
@@ -23,6 +24,7 @@ from infra_agent_mcp.policy import (
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
+    check_stack_env_set,
     check_stack_sync,
     check_unit_restart,
     get_operation_mode,
@@ -567,6 +569,44 @@ async def stack_sync(
         stdin_data=bundle_bytes,
         timeout_s=_SSH_BUILD_TIMEOUT_S,
     )
+
+
+def _read_env_file(env_file: str) -> str:
+    """Read and validate a local .env file's size, NUL absence, and UTF-8 encoding."""
+    path = Path(env_file)
+    if not path.is_file():
+        raise PolicyError(f"env_file not found or not a regular file: '{env_file}'.")
+    raw_bytes = path.read_bytes()
+    if b"\x00" in raw_bytes:
+        raise PolicyError("env_file must not contain NUL bytes.")
+    if len(raw_bytes) > _ENV_FILE_MAX_BYTES:
+        raise PolicyError(
+            f"env_file is {len(raw_bytes)} bytes, exceeding the {_ENV_FILE_MAX_BYTES}-byte limit."
+        )
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PolicyError("env_file must be valid UTF-8.") from exc
+
+
+@mcp.tool(annotations=_WRITE)
+async def stack_env_set(
+    host: str,
+    stack: str,
+    env_file: str,
+    confirm: bool = False,
+) -> str:
+    """Blind-pipe a local .env file over SSH stdin to <stack_dir>/.env (0600) without returning values.
+
+    Designed for `request_secret(delivery="file")` or local `.env` paths; validates `KEY=VALUE`
+    syntax, rejects NUL bytes, enforces the 64 KiB cap, and returns only key names (`KEY=[SET]`).
+    """
+    cfg = _get_host(host)
+    content = await asyncio.to_thread(_read_env_file, env_file)
+    keys = check_stack_env_set(cfg, stack, content, confirm=confirm)
+    await _run_remote(cfg, f"stack-env-set {stack}", stdin_data=content)
+    # INVARIANT: never echo secret values back to the caller; return only validated key names.
+    return "\n".join(f"{k}=[SET]" for k in keys)
 
 
 @mcp.tool(annotations=_WRITE)

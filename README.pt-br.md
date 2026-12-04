@@ -151,7 +151,8 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (tabela TSV de drift/sync em `allowed_stacks`; resolve `no-auth(<sha>)` localmente via `stack_repos`; `180s` se `check_registry=True`) |
 | `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` de timeout para build/deploy; `down` nunca remove volumes e sempre exige `confirm=True`) |
 | `stack_sync` | Destrutiva | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False` | `stack-sync` (`180s` de timeout; gera bundle Git local máx. 50 MiB, envia via `stdin`, `merge --ff-only` e opcionalmente faz build) |
-| `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` de timeout; clona repo, envia bundle Git local máx. 50 MiB ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` e faz rollback em falha) |
+| `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` de timeout; clona repo, envia bundle Git local máx. 50 MiB ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` + `hosts.generated.yaml` e faz rollback em falha) |
+| `stack_env_set` | Destrutiva | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (envia `.env` local via `stdin` máx. 64 KB sem ecoar valores, grava `.env` `0600` atomicamente, retorna apenas `KEY=[SET]`) |
 | `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
 
 ### Fluxos de Deploy Padronizados

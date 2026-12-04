@@ -749,3 +749,38 @@ def test_load_hosts_merges_generated_satellite_and_enforces_invariants(tmp_path)
     hosts2 = load_hosts(cfg)
     assert "web" in hosts2["worker"].allowed_stacks
     assert hosts2["worker"].stack_repos["web"] == "https://github.com/org/web.git"
+
+
+def test_check_stack_env_set_validation_and_tiers(monkeypatch) -> None:
+    from infra_agent_mcp.policy import _ENV_FILE_MAX_BYTES, check_stack_env_set
+
+    op = HostConfig(name="worker", ssh_host="worker-ssh", tier="operational", allowed_stacks=("app",))
+    crit = HostConfig(name="core", ssh_host="core-ssh", tier="critical", allowed_stacks=("app",))
+    sens = HostConfig(name="vault", ssh_host="vault-ssh", tier="sensitive", allowed_stacks=("app",))
+
+    valid_env = "# comment\nDB_PASS=super_secret_123\nAPI_KEY=abc\n"
+    assert check_stack_env_set(op, "app", valid_env) == ["DB_PASS", "API_KEY"]
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_env_set(crit, "app", valid_env, confirm=False)
+    assert check_stack_env_set(crit, "app", valid_env, confirm=True) == ["DB_PASS", "API_KEY"]
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_env_set(sens, "app", valid_env, confirm=True)
+
+    with pytest.raises(PolicyError, match="allowed_stacks"):
+        check_stack_env_set(op, "other", valid_env)
+
+    with pytest.raises(PolicyError, match="NUL"):
+        check_stack_env_set(op, "app", "A=1\x00\n")
+
+    with pytest.raises(PolicyError, match=f"{_ENV_FILE_MAX_BYTES}-byte"):
+        check_stack_env_set(op, "app", "A=" + ("x" * _ENV_FILE_MAX_BYTES))
+
+    for bad_env in ("", "# only comment\n", "NO_EQUALS_HERE\n", "123BAD=val\n", "BAD-KEY=val\n"):
+        with pytest.raises(PolicyError):
+            check_stack_env_set(op, "app", bad_env)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    with pytest.raises(PolicyError, match="observer"):
+        check_stack_env_set(op, "app", valid_env, confirm=True)

@@ -54,6 +54,10 @@ _COMPOSE_YAML_MAX_BYTES = 65_536
 # INVARIANT: byte cap must stay identical to GIT_BUNDLE_MAX_BYTES in remote/infra-agent-ctl.
 _GIT_BUNDLE_MAX_BYTES = 52_428_800
 
+# INVARIANT: byte cap must stay identical to ENV_FILE_MAX_BYTES in remote/infra-agent-ctl.
+_ENV_FILE_MAX_BYTES = 65_536
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -644,6 +648,55 @@ def check_self_update(host: HostConfig, confirm: bool) -> None:
     # INVARIANT: replacing the ForceCommand dispatcher binary is a control-plane mutation;
     # require explicit confirm=True on every writable tier.
     _require_confirm(host, mode, "self_update", confirm, always_confirm=True)
+
+
+def validate_env_content(content: str) -> list[str]:
+    """Validate .env KEY=VALUE syntax, NUL-byte absence, and byte cap; return key names."""
+    if "\x00" in content:
+        raise PolicyError("env_file must not contain NUL bytes.")
+    encoded_len = len(content.encode("utf-8"))
+    if encoded_len > _ENV_FILE_MAX_BYTES:
+        raise PolicyError(
+            f"env_file is {encoded_len} bytes, exceeding the {_ENV_FILE_MAX_BYTES}-byte limit."
+        )
+    keys: list[str] = []
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in raw_line:
+            raise PolicyError(f"Invalid .env syntax at line {lineno}: expected KEY=VALUE.")
+        key, _ = raw_line.split("=", 1)
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            raise PolicyError(
+                f"Invalid .env key '{key}' at line {lineno}: "
+                "must match ^[A-Za-z_][A-Za-z0-9_]*$."
+            )
+        if key not in keys:
+            keys.append(key)
+    if not keys:
+        raise PolicyError("env_file must contain at least one KEY=VALUE entry.")
+    return keys
+
+
+def check_stack_env_set(
+    host: HostConfig,
+    stack: str,
+    env_content: str,
+    confirm: bool = False,
+) -> list[str]:
+    """Enforce tier/mode policy, stack allowlist, and .env syntax before stack-env-set."""
+    validate_identifier(stack, "stack")
+    mode = _check_writable(host, "stack .env provisioning")
+    if stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks) or "none configured"
+        raise PolicyError(
+            f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
+        )
+    keys = validate_env_content(env_content)
+    _require_confirm(host, mode, f"Stack .env update for '{stack}'", confirm)
+    return keys
 
 
 def redact_secrets(text: str) -> str:

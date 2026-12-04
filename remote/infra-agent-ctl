@@ -17,6 +17,8 @@ PVE_NOTES_MAX_BYTES=16384
 COMPOSE_YAML_MAX_BYTES=65536
 # INVARIANT: byte cap must stay identical to _GIT_BUNDLE_MAX_BYTES in policy.py.
 GIT_BUNDLE_MAX_BYTES=52428800
+# INVARIANT: byte cap must stay identical to _ENV_FILE_MAX_BYTES in policy.py.
+ENV_FILE_MAX_BYTES=65536
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -857,6 +859,60 @@ case "$subcmd" in
         fi
         mv -f "${self_path}.new" "$self_path"
         echo "updated infra-agent-ctl (${old_sha:0:12} -> ${new_sha:0:12})"
+        ;;
+
+    stack-env-set)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-env-set <stack>"
+        require_writable
+        stack="${args[1]}"
+        validate_ident "$stack"
+        dir=$(resolve_stack_dir "$stack")
+        [[ -d "$dir" ]] || fail "stack directory does not exist: $dir"
+        # INVARIANT: .env payload travels via stdin (never SSH_ORIGINAL_COMMAND/syslog)
+        # and is capped at ENV_FILE_MAX_BYTES (+1 read bound prevents unbounded buffering).
+        tmp_env=$(mktemp)
+        env_stage="${dir}/.env.tmp.$$"
+        cleanup_env_set() {
+            rm -f "$tmp_env" "$env_stage"
+        }
+        trap cleanup_env_set EXIT
+        head -c $((ENV_FILE_MAX_BYTES + 1)) > "$tmp_env"
+        env_bytes=$(wc -c < "$tmp_env" | tr -d '[:space:]')
+        if (( env_bytes == 0 )); then
+            fail "env payload is empty"
+        fi
+        if (( env_bytes > ENV_FILE_MAX_BYTES )); then
+            fail "env payload exceeds ${ENV_FILE_MAX_BYTES} bytes"
+        fi
+        non_nul_bytes=$(tr -d '\0' < "$tmp_env" | wc -c | tr -d '[:space:]')
+        if (( non_nul_bytes != env_bytes )); then
+            fail "env payload must not contain NUL bytes"
+        fi
+        keys_out=$(awk '
+            {
+                sub(/\r$/, "", $0)
+                if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+                eq = index($0, "=")
+                if (eq <= 1) {
+                    printf "invalid syntax at line %d\n", NR > "/dev/stderr"
+                    exit 1
+                }
+                key = substr($0, 1, eq - 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                if (key !~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                    printf "invalid key at line %d\n", NR > "/dev/stderr"
+                    exit 1
+                }
+                if (!(key in seen)) {
+                    seen[key] = 1
+                    print key "=[SET]"
+                }
+            }
+        ' "$tmp_env") || fail "invalid .env syntax"
+        [[ -n "$keys_out" ]] || fail "env payload must contain at least one KEY=VALUE entry"
+        install -m 0600 "$tmp_env" "$env_stage"
+        mv -f "$env_stage" "${dir}/.env"
+        printf '%s\n' "$keys_out"
         ;;
 
     *)
