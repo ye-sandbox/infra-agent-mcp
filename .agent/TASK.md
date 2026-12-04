@@ -7,7 +7,11 @@
 
 ## Active Task
 
-*(none — backlog is empty; awaiting next roadmap item or release `[99.1]`)*
+### `[13.2]` Scaffold OpenTofu (`bpg/proxmox`) and cloud-init provisioning in `iac/proxmox/`
+
+- [ ] Add `iac/proxmox/` configuration (`versions.tf`, `providers.tf`, `variables.tf`, `terraform.tfvars.example`, `templates.tf`, `vms.tf`, `cloud-init/docker-host.yaml.tftpl`, `README.md`) targeting OpenTofu `>= 1.7` and `bpg/proxmox`, with optional native state encryption, env-var API token auth (zero hardcoded secrets), reserved template (`9000+`) and VM (`300+`) VMID ranges, `lifecycle { prevent_destroy = true }` on VMs, and cloud-init bootstrapping Docker + `qemu-guest-agent` + `ai-agent` readiness.
+- [ ] Update `.gitignore` to ignore `.terraform/`, `*.tfstate`, `*.tfstate.*`, `*.tfplan`, and `*.tfvars` (keeping `*.tfvars.example`), and document the `tofu plan` -> human approval -> `tofu apply` workflow in `README.md`.
+- [ ] Run validation suite (`uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh`, `git diff --check`) and commit atomically.
 
 ---
 
@@ -15,6 +19,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [13.1] | Add read-only `pve_template_list` (and remote `pve-template-list`) for Proxmox template & storage inspection | `3463627` | 2026-12-03 |
 | [12.1] | Add scoped `self_update` / `self-update` from pinned GitHub raw URL | `e512480` | 2026-12-03 |
 | [11.1] | Add `stack_updates` (and remote `stack-updates`) for low-token batch drift detection | `21c93c9` | 2026-12-03 |
 | [10.4] | Create `.agent/skills/project-deploy/SKILL.md` and register in `AGENTS.md` / READMEs | `e63b12f` | 2026-12-03 |
