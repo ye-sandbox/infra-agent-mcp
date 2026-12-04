@@ -7,12 +7,7 @@
 
 ## Active Task
 
-### `[15.2]` Post-Bootstrap Stack Auto-Registration (`hosts.generated.yaml`)
-- [ ] Add `hosts.generated.yaml` to `.gitignore`
-- [ ] Update `load_hosts()` in `src/infra_agent_mcp/policy.py` to perform additive-only merge of `allowed_stacks` and `stack_repos` from `hosts.generated.yaml` alongside `config_path`
-- [ ] Enforce invariants: satellite file MUST NEVER modify `tier`, `ssh_host`, `allowed_stack_roots`, `allowed_repo_prefixes`, or add anything to `sensitive` hosts
-- [ ] Add `register_bootstrapped_stack()` in `policy.py` and invoke it on successful `stack_bootstrap` in `server.py` (in `standard`/`autonomous`, or `supervised` with `confirm=True`)
-- [ ] Add unit tests in `tests/test_policy.py` and `tests/test_server.py`
+*(none — backlog is empty; awaiting next roadmap item or release `[99.1]`)*
 
 ---
 
@@ -20,6 +15,8 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [15.3] | Add blind-pipe `.env` provisioning (`stack_env_set` / `stack-env-set`) | `ccd7909` | 2026-12-03 |
+| [15.2] | Auto-register bootstrapped stacks in `hosts.generated.yaml` | `8711a3b` | 2026-12-03 |
 | [15.1] | Add global operation modes via `INFRA_AGENT_MODE` | `d1969f8` | 2026-12-03 |
 | [14.1] | Standardize zero-key-on-VM git-bundle and GHCR deployment workflows | `6be1715` | 2026-12-03 |
 | [13.2] | Scaffold OpenTofu (`bpg/proxmox`) and cloud-init provisioning in `iac/proxmox/` | `6c413b8` | 2026-12-03 |
