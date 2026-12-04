@@ -1,9 +1,9 @@
 # Copy to hosts.yaml (gitignored) and adjust to your infrastructure.
 # Tiers:
-#   operational: read + scoped stack_apply (up, pull, restart) on allowed stacks
-#   critical:    read + stack_plan; stack_apply requires confirm=true
-#   sensitive:   strictly read-only; stack_apply, stack_bootstrap, and unit_restart are always refused
-#                (restart_units, allowed_vmids, allowed_stack_roots, and allowed_repo_prefixes are rejected on sensitive hosts)
+#   operational: read + scoped stack_apply / stack_sync / stack_bootstrap on allowed stacks/roots
+#   critical:    read + stack_plan; stack_apply, stack_sync, and stack_bootstrap require confirm=true
+#   sensitive:   strictly read-only; stack_apply, stack_sync, stack_bootstrap, and unit_restart are always refused
+#                (restart_units, allowed_vmids, allowed_stack_roots, allowed_repo_prefixes, and stack_repos are rejected on sensitive hosts)
 
 hosts:
   app-worker:
@@ -16,7 +16,9 @@ hosts:
     allowed_stack_roots:
       - apps                      # named roots in /etc/infra-agent-ctl/roots.conf for stack_bootstrap
     allowed_repo_prefixes:
-      - https://github.com/my-org/  # URL prefixes allowed for stack_bootstrap(source="git")
+      - https://github.com/my-org/  # URL prefixes allowed for stack_bootstrap(git|bundle) and stack_sync
+    stack_repos:
+      my-app: https://github.com/my-org/my-app.git  # optional stack -> repo_url for zero-key stack_sync & stack_updates
     allowed_units:
       - docker
     allowed_containers: []  # optional; empty = any container may be inspected

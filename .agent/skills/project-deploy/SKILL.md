@@ -9,18 +9,30 @@ Use this playbook to deploy a new or updated Docker Compose project onto a manag
 
 ## Hard Guardrails
 
-- `[P0]` **Zero secrets in payloads:** Never embed plaintext passwords, API keys, tokens, or `.env` secrets inside `compose_yaml`, `repo_url`, or chat. `stack_bootstrap` fails closed if `redact_secrets(compose_yaml) != compose_yaml`.
+- `[P0]` **Zero secrets in payloads:** Never embed plaintext passwords, API keys, tokens, or `.env` secrets inside `compose_yaml`, `repo_url`, or chat. `stack_bootstrap` fails closed if `redact_secrets(compose_yaml) != compose_yaml`, and `_validate_repo_url` fails closed on embedded URL credentials or tokens.
+- `[P0]` **Zero Git keys on VMs by default:** Prefer `stack_bootstrap(source="bundle")` and `stack_sync` (which use the workstation's local credentials via a `stdin`-piped git bundle) or GHCR prebuilt images (`source="compose"` + `pull-up`). Never ask to store personal SSH keys or PATs on remote VMs.
 - `[P0]` **Respect host tiers & confirmations:**
-  - `sensitive` hosts are strictly read-only (`stack_bootstrap`, `stack_apply`, `docker_prune` are denied).
+  - `sensitive` hosts are strictly read-only (`stack_bootstrap`, `stack_sync`, `stack_apply`, `docker_prune` are denied).
   - `critical` hosts require explicit human confirmation (`confirm=True`) for every mutating call.
   - `stack_apply(..., action="down")` ALWAYS requires `confirm=True` on every tier (`operational` and `critical`).
-- `[P0]` **Stay within allowlists:** Never attempt to bypass `allowed_stack_roots`, `allowed_repo_prefixes`, `allowed_stacks`, or remote `/etc/infra-agent-ctl/{roots,repos,stacks}.conf`. If a target root, repo prefix, or stack is not allowlisted, stop and ask the operator to update the config.
+- `[P0]` **Stay within allowlists:** Never attempt to bypass `allowed_stack_roots`, `allowed_repo_prefixes`, `stack_repos`, `allowed_stacks`, or remote `/etc/infra-agent-ctl/{roots,repos,stacks}.conf`. If a target root, repo prefix, or stack is not allowlisted, stop and ask the operator to update the config.
+
+## Standardized Deployment Workflows
+
+Choose the workflow that matches how the project is built:
+
+1. **Zero-Key-on-VM Local Bundle (default for VM-built repos without GHCR):**
+   `stack_bootstrap(source="bundle")` -> `stack_updates()` -> `stack_plan()` -> `stack_sync(host, stack, branch="main", build=True)`.
+2. **GHCR / Registry (projects with prebuilt CI images):**
+   `stack_bootstrap(source="compose")` -> `stack_updates(check_registry=True)` -> `stack_plan()` -> `stack_apply(action="pull-up")`.
+3. **Legacy VM Deploy Key (only when the VM already holds `/etc/infra-agent-ctl/git_deploy_key`):**
+   `stack_bootstrap(source="git")` -> `stack_plan()` -> `stack_apply(action="deploy")`.
 
 ## Step 1: Preflight (`list_hosts`, `host_vitals`, `service_triage`)
 
 1. Call `list_hosts()` to verify:
-   - Target `<host>` exists, its `tier` (`operational` vs `critical`), and whether `stack` is already in `allowed_stacks`.
-   - For new stacks, confirm `<root>` is in `allowed_stack_roots` and (if using `source="git"`) `<repo_url>` matches `allowed_repo_prefixes`.
+   - Target `<host>` exists, its `tier` (`operational` vs `critical`), and whether `<stack>` is already in `allowed_stacks` (and `stack_repos` if configured).
+   - For new stacks, confirm `<root>` is in `allowed_stack_roots` and (if using `source="bundle"` or `source="git"`) `<repo_url>` matches `allowed_repo_prefixes`.
 2. Call `host_vitals(host=<host>)` to confirm sufficient free disk space (`df -h`), memory (`free -h`), and Docker disk usage before pulling or building images.
 3. Call `service_triage(host=<host>)` to capture baseline health and confirm there are no pre-existing OOM kills, failed systemd units, or unhealthy/restarting containers.
 
@@ -28,20 +40,21 @@ Use this playbook to deploy a new or updated Docker Compose project onto a manag
 
 If `<stack>` is not yet registered in remote `stacks.conf`:
 
-- **Git-backed project (`source="git"`):**
+- **Zero-key local bundle (`source="bundle"`, default for VM-built repos):**
   ```text
   stack_bootstrap(
       host=<host>,
       root=<root>,
       stack=<stack>,
-      source="git",
+      source="bundle",
       repo_url=<repo_url>,
+      branch="main",
       confirm=<True on critical, False on operational>,
   )
   ```
-  Clones `<repo_url>` into `<root_dir>/<stack>`, validates `docker compose config --quiet`, and registers `<stack>=<root_dir>/<stack>` in `stacks.conf` (`180s` timeout; rolls back directory and `stacks.conf` on failure).
+  Clones `<repo_url>` locally with workstation credentials into a single-branch `git bundle` (max 50 MiB), pipes it over SSH `stdin`, verifies and clones into `<root_dir>/<stack>`, sets `origin` to `<repo_url>`, validates `docker compose config --quiet`, and registers `<stack>=<root_dir>/<stack>` in `stacks.conf` (`180s` timeout; rolls back on failure).
 
-- **Inline Compose project (`source="compose"`):**
+- **Inline Compose project (`source="compose"`, default for GHCR/prebuilt images):**
   ```text
   stack_bootstrap(
       host=<host>,
@@ -54,16 +67,19 @@ If `<stack>` is not yet registered in remote `stacks.conf`:
   ```
   Pipes `compose_yaml` (max `65536` UTF-8 bytes, secret-free) over SSH `stdin` to `<root_dir>/<stack>/docker-compose.yml`, validates with `docker compose config --quiet`, and registers `<stack>` in `stacks.conf` (`180s` timeout; rolls back on failure).
 
-- **Post-bootstrap check:** If `<stack>` is not yet listed under `allowed_stacks` in local `hosts.yaml`, ask the operator to add `<stack>` to `allowed_stacks` before proceeding to Step 3.
+- **Legacy VM-side git clone (`source="git"`):**
+  Use only when the target VM already has read access (public repo or `/etc/infra-agent-ctl/git_deploy_key`). Same parameters as `bundle` (without piping over `stdin`).
 
-## Step 3: Plan & Apply (`stack_plan`, `stack_apply`)
+- **Post-bootstrap check:** If `<stack>` is not yet listed under `allowed_stacks` (and `stack_repos` for bundle sync) in local `hosts.yaml`, ask the operator to update `hosts.yaml` before proceeding to Step 3.
 
-1. Always run `stack_plan(host=<host>, stack=<stack>)` first to inspect `git status -sb`, `docker compose config --quiet`, and current `docker compose ps` without mutating.
-2. Choose the minimal `stack_apply` action:
-   - **`deploy`** (git-backed repo with local build): runs `git pull --ff-only` -> `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
-   - **`up-build`** (local Dockerfile without git pull): runs `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
-   - **`pull-up`** (prebuilt registry images): runs `docker compose config --quiet` -> `docker compose pull` -> `docker compose up -d`.
-3. Call `stack_apply(host=<host>, stack=<stack>, action=<action>, confirm=<True on critical, False on operational>)`.
+## Step 3: Check Updates, Plan & Apply (`stack_updates`, `stack_plan`, `stack_sync`, `stack_apply`)
+
+1. Run `stack_updates(host=<host>, check_registry=<True for GHCR>)` to inspect git/image drift (`hosts.yaml` `stack_repos` resolves `no-auth(<sha>)` rows locally) and `stack_plan(host=<host>, stack=<stack>)` to inspect `git status -sb`, `docker compose config --quiet`, and `docker compose ps` without mutating.
+2. Choose the minimal update action:
+   - **`stack_sync(host=<host>, stack=<stack>, branch="main", repo_url=<optional if in stack_repos>, build=True, confirm=...)`** (Zero-key bundle workflow): packages local repo into a `git bundle`, verifies and fast-forwards on the VM (`merge --ff-only`), and runs `docker compose config --quiet` -> `up -d --build` -> `ps` (`180s` timeout).
+   - **`stack_apply(..., action="pull-up")`** (GHCR / prebuilt registry images): runs `docker compose config --quiet` -> `docker compose pull` -> `docker compose up -d`.
+   - **`stack_apply(..., action="up-build")`** (local Dockerfile changes without git sync): runs `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
+   - **`stack_apply(..., action="deploy")`** (legacy VM deploy-key repo): runs `git pull --ff-only` -> `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
 
 ## Step 4: Verify Deployment (`stack_plan`, `stack_logs`, `service_triage`)
 

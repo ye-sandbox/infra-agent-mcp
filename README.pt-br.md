@@ -62,7 +62,7 @@ my-app=/opt/stacks/my-app
 monitoring=/opt/stacks/monitoring
 ```
 
-Para `stack_bootstrap`, `--roots` envia `/etc/infra-agent-ctl/roots.conf` (`nome=/diretorio/pai/absoluto`, um por linha), `--repos` envia `/etc/infra-agent-ctl/repos.conf` (prefixos de `repo_url` permitidos, um por linha) e `--deploy-key` instala `/etc/infra-agent-ctl/git_deploy_key` (`0600` `root:root`) usada por `stack_apply(action="deploy")` e `stack_bootstrap(source="git")`.
+Para `stack_bootstrap`, `--roots` envia `/etc/infra-agent-ctl/roots.conf` (`nome=/diretorio/pai/absoluto`, um por linha), `--repos` envia `/etc/infra-agent-ctl/repos.conf` (prefixos de `repo_url` permitidos, um por linha) e `--deploy-key` instala opcionalmente `/etc/infra-agent-ctl/git_deploy_key` (`0600` `root:root`) para o modo legado `stack_apply(action="deploy")` e `stack_bootstrap(source="git")`. No fluxo padrão sem chave na VM (`stack_bootstrap(source="bundle")` e `stack_sync`), nenhuma chave Git precisa ficar armazenada nas VMs.
 
 2. Crie um usuário dedicado `ai-agent`, instale [`deploy/sudoers-ai-agent.example`](deploy/sudoers-ai-agent.example) em `/etc/sudoers.d/ai-agent` (preservando `SSH_ORIGINAL_COMMAND`) e restrinja `~ai-agent/.ssh/authorized_keys`:
 
@@ -70,7 +70,7 @@ Para `stack_bootstrap`, `--roots` envia `/etc/infra-agent-ctl/roots.conf` (`nome
 command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... mcp-agent
 ```
 
-3. Opcional — ative o modo somente leitura no próprio host remoto (bloqueia `stack-apply`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot` e `pve-notes-set`):
+3. Opcional — ative o modo somente leitura no próprio host remoto (bloqueia `stack-apply`, `stack-sync`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot` e `pve-notes-set`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -93,9 +93,10 @@ Veja [`hosts.example.yaml`](hosts.example.yaml) para um template completo. Cada 
 |---|---|---|
 | `ssh_host` | Alias SSH definido em `~/.ssh/config` (`BatchMode=yes` obrigatório) | *(obrigatório)* |
 | `tier` | Tier de risco: `operational`, `critical` ou `sensitive` | `sensitive` |
-| `allowed_stacks` | Lista de stacks Compose permitidas para `stack_plan`, `stack_logs`, `stack_apply` | `[]` |
+| `allowed_stacks` | Lista de stacks Compose permitidas para `stack_plan`, `stack_updates`, `stack_logs`, `stack_sync`, `stack_apply` | `[]` |
 | `allowed_stack_roots` | Lista de raízes nomeadas de stack permitidas para `stack_bootstrap`; também devem existir em `/etc/infra-agent-ctl/roots.conf` (recusado em hosts `sensitive`) | `[]` |
-| `allowed_repo_prefixes` | Lista de prefixos de URL Git permitidos para `stack_bootstrap(source="git")`; também devem corresponder a `/etc/infra-agent-ctl/repos.conf` (recusado em hosts `sensitive`) | `[]` |
+| `allowed_repo_prefixes` | Lista de prefixos de URL Git permitidos para `stack_bootstrap(source="git"\|"bundle")` e `stack_sync`; em `source="git"` também devem corresponder a `/etc/infra-agent-ctl/repos.conf` (recusado em hosts `sensitive`) | `[]` |
+| `stack_repos` | Mapeamento opcional `stack -> repo_url` (validado contra `allowed_stacks` e `allowed_repo_prefixes`; recusado em hosts `sensitive`) usado como padrão em `stack_sync` e resolução local em `stack_updates` | `{}` |
 | `allowed_units` | Lista de units systemd permitidas para `service_logs` (`source="journal"`) | `[]` |
 | `allowed_containers` | Lista de containers Docker permitidos para `service_logs` (`[]` = qualquer container) | `[]` |
 | `allowed_vmids` | VMIDs Proxmox (100..999999999) permitidos para `pve_guest_action`, `pve_snapshot_action` e `pve_notes_set`; também devem constar em `/etc/infra-agent-ctl/vmids.conf` (recusado em hosts `sensitive`) | `[]` |
@@ -103,7 +104,7 @@ Veja [`hosts.example.yaml`](hosts.example.yaml) para um template completo. Cada 
 
 ### Matriz de Políticas por Tier
 
-| Tier | Tools de Leitura e Triagem | `stack_apply` / `stack_bootstrap` / `unit_restart` |
+| Tier | Tools de Leitura e Triagem | `stack_apply` / `stack_sync` / `stack_bootstrap` / `unit_restart` |
 |---|---|---|
 | `operational` | Permitido | Permitido nos alvos em allowlist |
 | `critical` | Permitido | Permitido nos alvos em allowlist com `confirm=True` |
@@ -146,9 +147,21 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
+| `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (tabela TSV de drift/sync em `allowed_stacks`; resolve `no-auth(<sha>)` localmente via `stack_repos`; `180s` se `check_registry=True`) |
 | `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` de timeout para build/deploy; `down` nunca remove volumes e sempre exige `confirm=True`) |
-| `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False` | `stack-bootstrap` (`180s` de timeout; clona repo ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` e faz rollback em falha) |
+| `stack_sync` | Destrutiva | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False` | `stack-sync` (`180s` de timeout; gera bundle Git local máx. 50 MiB, envia via `stdin`, `merge --ff-only` e opcionalmente faz build) |
+| `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` de timeout; clona repo, envia bundle Git local máx. 50 MiB ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` e faz rollback em falha) |
 | `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
+
+### Fluxos de Deploy Padronizados
+
+1. **Bundle Local sem Chave na VM (padrão para builds na VM sem GHCR):**
+   - Faça o bootstrap com `stack_bootstrap(..., source="bundle", repo_url=...)` e configure `stack_repos` em `hosts.yaml`.
+   - Verifique divergências com `stack_updates` (resolve `no-auth(<sha>)` localmente via `stack_repos`), valide com `stack_plan` e envie atualizações via `stack_sync(host, stack, branch="main", build=True)` — sem armazenar chaves GitHub ou PATs na VM.
+2. **GHCR / Registry (projetos com imagens pré-compiladas no CI):**
+   - Faça o bootstrap com `stack_bootstrap(..., source="compose", compose_yaml=...)`, verifique imagens com `stack_updates(check_registry=True)`, valide com `stack_plan` e atualize via `stack_apply(..., action="pull-up")`.
+3. **Legado com Deploy Key na VM (opcional):**
+   - Instale `/etc/infra-agent-ctl/git_deploy_key` via `--deploy-key`, faça bootstrap com `source="git"` e atualize com `stack_apply(..., action="deploy")`.
 
 ### Perfis de VM e Skills Operacionais
 
