@@ -12,3 +12,9 @@ deploy/targets.conf
 deploy/targets.txt
 profiles/*.md
 !profiles/TEMPLATE.md
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example

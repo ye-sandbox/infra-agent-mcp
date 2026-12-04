@@ -1,0 +1,50 @@
+#cloud-config
+hostname: ${hostname}
+manage_etc_hosts: true
+package_update: true
+package_upgrade: false
+
+users:
+  - name: ${admin_user}
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    lock_passwd: true
+    ssh_authorized_keys:
+%{ for key in admin_ssh_public_keys ~}
+      - ${key}
+%{ endfor ~}
+  - name: ai-agent
+    gecos: "infra-agent-mcp restricted SSH account"
+    shell: /bin/bash
+    lock_passwd: true
+
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - gnupg
+  - qemu-guest-agent
+  - ufw
+
+write_files:
+  - path: /etc/infra-agent-ctl/.cloud-init-ready
+    permissions: "0644"
+    owner: root:root
+    content: |
+      provisioned_by=iac/proxmox
+      stack_root=${stack_root_path}
+
+runcmd:
+  - [systemctl, enable, --now, qemu-guest-agent]
+  - [mkdir, -p, /etc/infra-agent-ctl, "${stack_root_path}"]
+  - [chmod, "0755", /etc/infra-agent-ctl, "${stack_root_path}"]
+  - [mkdir, -p, /home/ai-agent/.ssh]
+  - [chown, -R, "ai-agent:ai-agent", /home/ai-agent/.ssh]
+  - [chmod, "0700", /home/ai-agent/.ssh]
+  - |
+    if ! command -v docker >/dev/null 2>&1; then
+      curl -fsSL https://get.docker.com | sh
+    fi
+  - [systemctl, enable, --now, docker]
+  - [usermod, -aG, docker, "${admin_user}"]

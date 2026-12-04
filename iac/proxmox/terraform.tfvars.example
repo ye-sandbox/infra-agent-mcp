@@ -1,0 +1,42 @@
+# Copy to terraform.tfvars (gitignored) and adjust for your Proxmox environment.
+# Set API credentials in your shell environment instead of this file:
+#   export PROXMOX_VE_ENDPOINT="https://pve.example.internal:8006/"
+#   export PROXMOX_VE_API_TOKEN="tofu@pam!iac=replace-with-token-secret"
+
+proxmox_node          = "pve"
+proxmox_insecure      = false
+datastore_id          = "local-lvm"
+snippets_datastore_id = "local"
+image_datastore_id    = "local"
+network_bridge        = "vmbr0"
+
+admin_user = "ops"
+admin_ssh_public_keys = [
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithOperatorPublicKey ops@workstation",
+]
+stack_root_path = "/opt/stacks"
+
+templates = {
+  ubuntu-2404 = {
+    vmid       = 9000
+    name       = "ubuntu-2404-cloud-tmpl"
+    image_url  = "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+    image_file = "noble-server-cloudimg-amd64.qcow2"
+    tags       = ["ubuntu", "24.04"]
+  }
+}
+
+vms = {
+  app-01 = {
+    vmid         = 301
+    hostname     = "app-01"
+    template_key = "ubuntu-2404"
+    cores        = 2
+    memory_mb    = 4096
+    disk_gb      = 40
+    ip_cidr      = "192.0.2.31/24"
+    gateway      = "192.0.2.1"
+    nameservers  = ["1.1.1.1", "9.9.9.9"]
+    tags         = ["docker", "operational"]
+  }
+}

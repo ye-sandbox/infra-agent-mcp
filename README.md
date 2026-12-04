@@ -180,6 +180,21 @@ Add `infra-agent-mcp` to your MCP client configuration:
 - **Safe maintenance skill ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)):** Guides snapshot-gated SSH maintenance (OS patching, CVE remediation, upgrades) -> load profile -> create `agent-<YYYYMMDD>-<slug>` snapshot -> apply with prompt-injection hygiene -> run smoke tests -> rollback on failure -> sync profile.
 - **Project deploy skill ([`.agent/skills/project-deploy/SKILL.md`](.agent/skills/project-deploy/SKILL.md)):** Guides lightweight agents through preflight (`list_hosts`, `host_vitals`, `service_triage`) -> `stack_bootstrap` (`git` / `compose`) -> `stack_plan` & `stack_apply` (`deploy`, `up-build`, `pull-up`) -> verification (`stack_logs`, `service_triage`) -> rollback & cleanup rules.
 
+### Proxmox VM Provisioning (`iac/proxmox/`)
+
+Use [`iac/proxmox/`](iac/proxmox/README.md) (OpenTofu `>= 1.7` + `bpg/proxmox`) to provision cloud-init base templates (reserved VMIDs `9000+`) and Docker host VMs (reserved VMIDs `300..8999` with `lifecycle { prevent_destroy = true }`). Authentication uses `PROXMOX_VE_ENDPOINT` and `PROXMOX_VE_API_TOKEN` environment variables (never hardcoded secrets), and `.gitignore` excludes `.terraform/`, `*.tfstate`, `*.tfstate.*`, `*.tfplan`, and `*.tfvars` (keeping `*.tfvars.example`).
+
+```bash
+cd iac/proxmox
+cp terraform.tfvars.example terraform.tfvars
+tofu init
+tofu plan -out=main.tfplan
+# Obtain human approval after reviewing the plan before applying:
+tofu apply main.tfplan
+```
+
+After provisioning, inspect templates/storages with `pve_template_list`, bootstrap `infra-agent-ctl` with `deploy/install-remote.sh --setup-user`, and complete onboarding with [`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md).
+
 ## Development
 
 ### Repository Layout
@@ -189,6 +204,7 @@ infra-agent-mcp/
 ├── .agent/skills/           # Operational skills (vm-onboarding, vm-safe-ops, project-deploy)
 ├── deploy/                  # Remote installer, batch updater, and sudoers template
 ├── docs/adr/                # Architectural decision log
+├── iac/proxmox/             # OpenTofu (bpg/proxmox) templates, VMs, and cloud-init config
 ├── profiles/                # VM profile template (profiles/*.md gitignored)
 ├── remote/                  # SSH ForceCommand bash dispatcher (infra-agent-ctl)
 ├── src/infra_agent_mcp/     # FastMCP server and policy enforcement
