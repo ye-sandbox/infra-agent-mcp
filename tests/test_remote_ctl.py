@@ -355,6 +355,112 @@ def test_pve_status_without_pve_tools(env, tmp_path) -> None:
     assert r.returncode == 0 and "qm not installed" in r.stdout
 
 
+def _install_template_mocks(env) -> None:
+    fake_qm = """#!/usr/bin/env bash
+echo "qm $*" >> "$FAKE_LOG"
+if [[ "$1" == "list" ]]; then
+    cat <<'EOF'
+      VMID NAME                 STATUS     MEM(MB)    BOOTDISK(GB) PID
+       101 app-vm               running    4096              32.00 1234
+      9000 ubuntu-2404-tmpl     stopped    2048               2.20 0
+EOF
+elif [[ "$1" == "config" ]]; then
+    if [[ "$2" == "101" ]]; then
+        printf '%s\\n' "name: app-vm" "cores: 2" "memory: 4096"
+    elif [[ "$2" == "9000" ]]; then
+        cat <<'EOF'
+name: ubuntu-2404-tmpl
+template: 1
+ostype: l26
+cores: 2
+memory: 2048
+boot: order=scsi0
+scsihw: virtio-scsi-single
+scsi0: local-lvm:base-9000-disk-0,size=2252M
+net0: virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0
+tags: template;ubuntu
+ciuser: ai-agent
+ipconfig0: ip=dhcp
+description: secret%20note%0AAPI_KEY%3D123
+sshkeys: ssh-ed25519%20AAAAC3NzaC1lZDI1NTE5AAAAItest
+cipassword: super-secret-password
+EOF
+    fi
+fi
+"""
+    fake_pvesm = """#!/usr/bin/env bash
+echo "pvesm $*" >> "$FAKE_LOG"
+if [[ "$1" == "status" ]]; then
+    cat <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        12345678        81123456   12.53%
+local-lvm     lvmthin     active       400000000        50000000       350000000   12.50%
+nas-bak           dir   inactive               0               0               0    0.00%
+EOF
+elif [[ "$1" == "list" ]]; then
+    echo "Volid                                       Format  Type              Size VMID"
+    echo "${2}:iso/ubuntu-24.04-live-server-amd64.iso  iso     iso          2700000000"
+fi
+"""
+    for name, body in (("qm", fake_qm), ("pvesm", fake_pvesm)):
+        p = env["bin"] / name
+        p.write_text(body)
+        p.chmod(0o755)
+
+
+def test_pve_template_list_filters_templates_and_omits_secrets(env) -> None:
+    _install_template_mocks(env)
+    (env["conf"] / "mode").write_text("readonly\n")
+    r, log = call(env, "pve-template-list")
+    assert r.returncode == 0, r.stderr
+    assert "--- vmid 9000 ---" in r.stdout
+    assert "name: ubuntu-2404-tmpl" in r.stdout
+    assert "template: 1" in r.stdout
+    assert "scsi0: local-lvm:base-9000-disk-0,size=2252M" in r.stdout
+    assert "ciuser: ai-agent" in r.stdout
+    assert "app-vm" not in r.stdout
+    for forbidden in (
+        "description:",
+        "sshkeys:",
+        "cipassword:",
+        "secret%20note",
+        "AAAAC3Nza",
+        "super-secret-password",
+    ):
+        assert forbidden not in r.stdout
+    assert "pvesm list local --content iso,vztmpl,images" in log
+    assert "pvesm list local-lvm" not in log
+    assert "pvesm list nas-bak" not in log
+
+
+def test_pve_template_list_storage_arg_and_denials(env) -> None:
+    _install_template_mocks(env)
+    r, log = call(env, "pve-template-list local-lvm")
+    assert r.returncode == 0, r.stderr
+    assert "pvesm list local-lvm --content iso,vztmpl,images" in log
+    assert "local-lvm:iso/" in r.stdout
+
+    env["log"].write_text("")
+    for bad in ("-bad", "a..b", "a;b", "a/b"):
+        r_bad, log_bad = call(env, f"pve-template-list {bad}")
+        assert r_bad.returncode != 0 and "invalid identifier" in r_bad.stderr
+        assert "pvesm" not in log_bad and "qm " not in log_bad
+
+    r_extra, _ = call(env, "pve-template-list local extra")
+    assert r_extra.returncode != 0 and "usage" in r_extra.stderr
+
+
+def test_pve_template_list_without_pve_tools(env, tmp_path) -> None:
+    tools = tmp_path / "minimal_tpl"
+    tools.mkdir()
+    for name in ("env", "bash", "basename"):
+        (tools / name).symlink_to(shutil.which(name) or f"/usr/bin/{name}")
+    r, _ = call(env, "pve-template-list", path_tail=str(tools))
+    assert r.returncode == 0
+    assert "qm not installed on this host; skipped" in r.stdout
+    assert "pvesm not installed on this host; skipped" in r.stdout
+
+
 FAKE_PVE_TOOL = """#!/usr/bin/env bash
 echo "$(basename "$0") $*" >> "$FAKE_LOG"
 # 'status <vmid>' succeeds only for the vmid this tool "owns"; other verbs always succeed.

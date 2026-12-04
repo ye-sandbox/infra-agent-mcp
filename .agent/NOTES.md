@@ -26,6 +26,7 @@
 | `service_logs(host, target, source, lines)` | `docker-logs <target> <lines>` / `journal <target> <lines>` | All tiers | `lines` clamped `1..500`; `journal` requires `target in allowed_units`. |
 | `unit_status(host, unit)` | `unit-status <unit>` | All tiers | `systemctl status -n 0`; requires `unit in allowed_units`. |
 | `pve_status(host)` | `pve-status` | All tiers | Read-only `qm list`, `pct list`, `pvesm status`, `zpool status -x`; each missing binary is skipped with a notice. |
+| `pve_template_list(host, storage)` | `pve-template-list [storage]` | All tiers | Read-only; inspects `template: 1` VMs (`qm list` + filtered `qm config` omitting `description`, `sshkeys`, `cipassword`) and `pvesm list <storage> --content iso,vztmpl,images` (requested `storage` validated with `validate_ident`, or active `dir` storages); missing `qm`/`pvesm` skipped. |
 | `pve_snapshot_list(host, vmid)` | `pve-snapshot-list <vmid>` | All tiers | Read-only `qm listsnapshot` / `pct listsnapshot`; `vmid` validated `100..999999999`. |
 | `pve_notes_get(host, vmid)` | `pve-notes-get <vmid>` | All tiers | Read-only; extracts ONLY the `description:` line from `qm/pct config`, URL-decodes in Python, then redacts and truncates. |
 | `host_network(host, include_firewall)` | `network-status [firewall]` | All tiers | Read-only `ss -tulpn`, `ufw status`, `fail2ban-client status`; `include_firewall=True` adds `nft list ruleset` / `iptables -S` (capped at 200 lines); each missing binary is skipped with a notice. |

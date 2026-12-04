@@ -288,6 +288,25 @@ def test_pve_status_command(ssh) -> None:
     assert ssh["calls"][-1][-1] == "pve-status"
 
 
+def test_pve_template_list_command_validation_and_redaction(ssh) -> None:
+    ssh["proc"] = FakeProc(b"--- vmid 9000 ---\n  name: tmpl\nDB_PASSWORD=hunter2\n")
+    out = run(server.pve_template_list("worker"))
+    assert ssh["calls"][-1][-1] == "pve-template-list"
+    assert "DB_PASSWORD=[REDACTED]" in out and "hunter2" not in out
+
+    # Optional storage argument and sensitive tier read-only execution.
+    run(server.pve_template_list("vault", "local"))
+    assert ssh["calls"][-1][-1] == "pve-template-list local"
+    run(server.pve_template_list("vault"))
+    assert ssh["calls"][-1][-1] == "pve-template-list"
+
+    before = len(ssh["calls"])
+    for bad in ("-bad", "a..b", "a/b", " "):
+        with pytest.raises(PolicyError, match="Invalid storage"):
+            run(server.pve_template_list("worker", bad))
+    assert len(ssh["calls"]) == before
+
+
 def test_pve_guest_action_policy_and_command(ssh) -> None:
     run(server.pve_guest_action("worker", 101, "start"))
     assert ssh["calls"][-1][-1] == "pve-guest 101 start"

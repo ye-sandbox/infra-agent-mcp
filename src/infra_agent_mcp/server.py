@@ -198,6 +198,16 @@ async def pve_status(host: str) -> str:
 
 
 @mcp.tool(annotations=_READ)
+async def pve_template_list(host: str, storage: str = "") -> str:
+    """List Proxmox VM templates (`qm`) and ISO/cloud-image/template storage contents (`pvesm`)."""
+    cfg = _get_host(host)
+    if storage:
+        validate_identifier(storage, "storage")
+        return await _run_remote(cfg, f"pve-template-list {storage}")
+    return await _run_remote(cfg, "pve-template-list")
+
+
+@mcp.tool(annotations=_READ)
 async def pve_snapshot_list(host: str, vmid: int) -> str:
     """List Proxmox snapshots (`qm/pct listsnapshot`) for a VM or LXC container."""
     cfg = _get_host(host)

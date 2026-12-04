@@ -176,6 +176,60 @@ case "$subcmd" in
         optional_section "ZFS HEALTH (zpool status -x)" zpool status -x
         ;;
 
+    pve-template-list)
+        storage=""
+        if [[ ${#args[@]} -eq 2 ]]; then
+            storage="${args[1]}"
+            validate_ident "$storage"
+        elif [[ ${#args[@]} -ne 1 ]]; then
+            fail "usage: pve-template-list [storage]"
+        fi
+
+        echo "=== VM TEMPLATES (qm) ==="
+        if command -v qm >/dev/null 2>&1; then
+            vmids=$(qm list 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {print $1}' || true)
+            found_tpl=0
+            if [[ -n "$vmids" ]]; then
+                while IFS= read -r vmid; do
+                    [[ -z "$vmid" ]] && continue
+                    cfg=$(qm config "$vmid" 2>/dev/null || true)
+                    if printf '%s\n' "$cfg" | grep -Eq '^template:[[:space:]]*1([[:space:]]|$)'; then
+                        found_tpl=1
+                        echo "--- vmid ${vmid} ---"
+                        # INVARIANT: allowlist only non-sensitive hardware/boot/disk/net/tag/cloud-init keys;
+                        # omit description, sshkeys, and cipassword so secrets or keys are never leaked.
+                        printf '%s\n' "$cfg" | awk '/^(name|template|ostype|arch|bios|machine|cores|sockets|vcpus|cpu|numa|memory|balloon|boot|bootdisk|scsihw|scsi[0-9]+|sata[0-9]+|ide[0-9]+|virtio[0-9]+|efidisk[0-9]+|tpmstate[0-9]+|net[0-9]+|agent|serial[0-9]+|vga|onboot|protection|tags|ciuser|citype|ciupgrade|ipconfig[0-9]+|nameserver|searchdomain|cicustom):[[:space:]]*/ { print "  " $0 }'
+                    fi
+                done <<< "$vmids"
+            fi
+            if (( ! found_tpl )); then
+                echo "(no VM templates found)"
+            fi
+        else
+            echo "qm not installed on this host; skipped"
+        fi
+
+        echo "=== STORAGE CONTENTS (pvesm) ==="
+        if command -v pvesm >/dev/null 2>&1; then
+            if [[ -n "$storage" ]]; then
+                storages="$storage"
+            else
+                storages=$(pvesm status 2>/dev/null | awk '$2 == "dir" && $3 == "active" {print $1}' || true)
+            fi
+            if [[ -n "$storages" ]]; then
+                while IFS= read -r st; do
+                    [[ -z "$st" ]] && continue
+                    echo "--- storage: ${st} ---"
+                    pvesm list "$st" --content iso,vztmpl,images 2>&1 || true
+                done <<< "$storages"
+            else
+                echo "(no active directory storages found)"
+            fi
+        else
+            echo "pvesm not installed on this host; skipped"
+        fi
+        ;;
+
     network-status)
         include_firewall=0
         if [[ ${#args[@]} -eq 2 && "${args[1]}" == "firewall" ]]; then

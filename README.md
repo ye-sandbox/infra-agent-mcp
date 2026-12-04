@@ -156,6 +156,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
+| `pve_template_list` | Read-only | `host: str`, `storage: str = ""` | `pve-template-list [storage]` (VM templates via `qm` without `description`/`sshkeys`/`cipassword` + `pvesm list` `iso,vztmpl,images`) |
 | `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
 | `pve_notes_get` | Read-only | `host: str`, `vmid: int` | `pve-notes-get` |
 | `host_network` | Read-only | `host: str`, `include_firewall=False` | `network-status [firewall]` |
