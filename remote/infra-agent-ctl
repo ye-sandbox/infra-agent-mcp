@@ -19,6 +19,8 @@ COMPOSE_YAML_MAX_BYTES=65536
 GIT_BUNDLE_MAX_BYTES=52428800
 # INVARIANT: byte cap must stay identical to _ENV_FILE_MAX_BYTES in policy.py.
 ENV_FILE_MAX_BYTES=65536
+# INVARIANT: byte cap must stay identical to _DOCKER_AUTH_MAX_BYTES in policy.py.
+DOCKER_AUTH_MAX_BYTES=16384
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -623,13 +625,49 @@ case "$subcmd" in
 
     stack-apply)
         require_writable
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down>"
+        [[ ${#args[@]} -eq 3 || ${#args[@]} -eq 4 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth]"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
+        auth_flag="${args[3]:-}"
+        if [[ -n "$auth_flag" ]]; then
+            [[ "$auth_flag" == "with-auth" ]] || fail "unsupported stack-apply option: $auth_flag"
+            [[ "$action" == "pull" || "$action" == "pull-up" ]] || fail "with-auth is only supported for pull and pull-up"
+        fi
+        tmp_docker_cfg=""
+        cleanup_docker_auth() {
+            if [[ -n "$tmp_docker_cfg" ]]; then
+                rm -rf "$tmp_docker_cfg"
+            fi
+        }
+        if [[ "$auth_flag" == "with-auth" ]]; then
+            # INVARIANT: ephemeral DOCKER_CONFIG lives in /dev/shm (or mktemp) with 0700/0600
+            # and is wiped immediately after pull and on EXIT so no token persists on target.
+            trap cleanup_docker_auth EXIT
+            if [[ -d /dev/shm && -w /dev/shm ]]; then
+                tmp_docker_cfg=$(mktemp -d /dev/shm/infra-agent-docker.XXXXXX)
+            else
+                tmp_docker_cfg=$(mktemp -d)
+            fi
+            chmod 0700 "$tmp_docker_cfg"
+            tmp_auth_file="${tmp_docker_cfg}/config.json"
+            head -c $((DOCKER_AUTH_MAX_BYTES + 1)) > "$tmp_auth_file"
+            auth_bytes=$(wc -c < "$tmp_auth_file" | tr -d '[:space:]')
+            (( auth_bytes > 0 )) || fail "docker auth payload is empty"
+            (( auth_bytes <= DOCKER_AUTH_MAX_BYTES )) || fail "docker auth payload exceeds ${DOCKER_AUTH_MAX_BYTES} bytes"
+            non_nul_bytes=$(tr -d '\0' < "$tmp_auth_file" | wc -c | tr -d '[:space:]')
+            (( non_nul_bytes == auth_bytes )) || fail "docker auth payload must not contain NUL bytes"
+            chmod 0600 "$tmp_auth_file"
+        fi
         cd "$stack_dir"
         case "$action" in
             pull)
-                docker compose pull
+                if [[ -n "$tmp_docker_cfg" ]]; then
+                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull
+                    cleanup_docker_auth
+                    tmp_docker_cfg=""
+                else
+                    docker compose pull
+                fi
                 ;;
             up)
                 docker compose config --quiet
@@ -644,7 +682,13 @@ case "$subcmd" in
                 # INVARIANT: set -e aborts on the first failure, so a failed config check
                 # or pull never reaches `up -d` and running containers stay untouched.
                 docker compose config --quiet
-                docker compose pull
+                if [[ -n "$tmp_docker_cfg" ]]; then
+                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull
+                    cleanup_docker_auth
+                    tmp_docker_cfg=""
+                else
+                    docker compose pull
+                fi
                 docker compose up -d
                 docker compose ps
                 ;;

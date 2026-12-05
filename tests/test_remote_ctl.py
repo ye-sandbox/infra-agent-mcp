@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -147,6 +148,70 @@ def test_stack_apply_pull_up_stops_on_failed_pull(env) -> None:
     )
     r, log = call(env, "stack-apply app pull-up")
     assert r.returncode != 0 and "compose up" not in log
+
+
+def test_stack_apply_pull_up_with_auth_ephemeral(env) -> None:
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "docker $* DOCKER_CONFIG=${DOCKER_CONFIG:-unset}" >> "$FAKE_LOG"\n'
+        'if [[ "$2" == "pull" ]]; then\n'
+        '    test -n "${DOCKER_CONFIG:-}" && test -f "${DOCKER_CONFIG}/config.json"\n'
+        '    cat "${DOCKER_CONFIG}/config.json" >> "$FAKE_LOG"\n'
+        '    echo "" >> "$FAKE_LOG"\n'
+        '    echo "PULL_CFG=${DOCKER_CONFIG}"\n'
+        'fi\n'
+        'exit 0\n'
+    )
+    auth_json = '{"auths":{"ghcr.io":{"auth":"dXNlcjp0b2tlbg=="}}}'
+    e = {
+        "PATH": f"{env['bin']}:/usr/bin:/bin",
+        "FAKE_LOG": str(env["log"]),
+        "USER": "tester",
+        "SSH_ORIGINAL_COMMAND": "stack-apply app pull-up with-auth",
+    }
+    r = subprocess.run(
+        [BASH, str(env["script"])],
+        env=e,
+        input=auth_json.encode("utf-8"),
+        capture_output=True,
+        check=False,
+    )
+    assert r.returncode == 0, r.stderr.decode("utf-8", errors="replace")
+    stdout_text = r.stdout.decode("utf-8", errors="replace")
+    pull_cfg_line = [line for line in stdout_text.splitlines() if line.startswith("PULL_CFG=")][0]
+    pull_cfg_dir = pull_cfg_line.split("=", 1)[1]
+    assert not os.path.exists(pull_cfg_dir)
+
+    log = env["log"].read_text()
+    assert f"docker compose pull DOCKER_CONFIG={pull_cfg_dir}" in log
+    assert "docker compose up -d DOCKER_CONFIG=unset" in log
+    assert auth_json in log
+
+    # Empty, NUL, oversized payloads, and non-pull actions with `with-auth` fail closed.
+    r_empty = subprocess.run(
+        [BASH, str(env["script"])], env=e, input=b"", capture_output=True, check=False
+    )
+    assert r_empty.returncode != 0 and "empty" in r_empty.stderr.decode("utf-8", errors="replace")
+
+    r_nul = subprocess.run(
+        [BASH, str(env["script"])], env=e, input=b'{"a":\x00}', capture_output=True, check=False
+    )
+    assert r_nul.returncode != 0 and "NUL" in r_nul.stderr.decode("utf-8", errors="replace")
+
+    r_big = subprocess.run(
+        [BASH, str(env["script"])], env=e, input=b"x" * 16385, capture_output=True, check=False
+    )
+    assert r_big.returncode != 0 and "exceeds" in r_big.stderr.decode("utf-8", errors="replace")
+
+    e_up = {**e, "SSH_ORIGINAL_COMMAND": "stack-apply app up with-auth"}
+    r_up = subprocess.run(
+        [BASH, str(env["script"])],
+        env=e_up,
+        input=auth_json.encode("utf-8"),
+        capture_output=True,
+        check=False,
+    )
+    assert r_up.returncode != 0 and "only supported for pull" in r_up.stderr.decode("utf-8", errors="replace")
 
 
 def test_docker_prune_scope_and_readonly(env) -> None:

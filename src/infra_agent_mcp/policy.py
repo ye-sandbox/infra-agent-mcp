@@ -58,6 +58,9 @@ _GIT_BUNDLE_MAX_BYTES = 52_428_800
 _ENV_FILE_MAX_BYTES = 65_536
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+# INVARIANT: byte cap must stay identical to DOCKER_AUTH_MAX_BYTES in remote/infra-agent-ctl.
+_DOCKER_AUTH_MAX_BYTES = 16_384
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""

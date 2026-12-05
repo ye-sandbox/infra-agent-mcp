@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import os
 import re
 import tempfile
@@ -14,6 +16,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from infra_agent_mcp.policy import (
+    _DOCKER_AUTH_MAX_BYTES,
     _ENV_FILE_MAX_BYTES,
     _GIT_BUNDLE_MAX_BYTES,
     HostConfig,
@@ -66,6 +69,125 @@ _REGISTRY_AUTH_ERROR_RE = re.compile(
     r"unauthorized|authentication required|denied|pull access denied",
     re.IGNORECASE,
 )
+_CRED_HELPER_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_CRED_TIMEOUT_S = 5.0
+
+
+def _encode_basic_auth(username: str, secret: str) -> str:
+    """Encode Docker basic-auth credentials as base64(username:secret)."""
+    return base64.b64encode(f"{username}:{secret}".encode()).decode("ascii")
+
+
+async def _run_local_cred_cmd(
+    cmd: list[str],
+    *,
+    stdin_text: str | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str | None:
+    """Run a local credential lookup CLI without prompting; return stdout or None."""
+    env = {**os.environ, **(extra_env or {})}
+    stdin_mode = asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=stdin_mode,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except FileNotFoundError:
+        return None
+    payload = stdin_text.encode("utf-8") if stdin_text is not None else None
+    try:
+        out_b, _ = await asyncio.wait_for(proc.communicate(payload), timeout=_CRED_TIMEOUT_S)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    if proc.returncode != 0:
+        return None
+    text = out_b.decode("utf-8", errors="replace").strip()
+    return text or None
+
+
+async def _query_docker_credential_helper(helper: str, registry: str) -> tuple[str, str] | None:
+    """Query `docker-credential-<helper> get` for (username, secret)."""
+    if not _CRED_HELPER_RE.match(helper):
+        return None
+    raw = await _run_local_cred_cmd([f"docker-credential-{helper}", "get"], stdin_text=f"{registry}\n")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    user, secret = parsed.get("Username"), parsed.get("Secret")
+    if isinstance(user, str) and isinstance(secret, str) and user and secret:
+        return user, secret
+    return None
+
+
+async def _load_docker_config_auths() -> dict[str, dict[str, str]]:
+    """Read inline auths and credential-helper entries from workstation Docker config."""
+    cfg_dir = os.environ.get("DOCKER_CONFIG", "").strip()
+    cfg_path = Path(cfg_dir) / "config.json" if cfg_dir else Path.home() / ".docker" / "config.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+
+    auths: dict[str, dict[str, str]] = {}
+    raw_auths = data.get("auths") if isinstance(data.get("auths"), dict) else {}
+    for reg, entry in raw_auths.items():
+        if isinstance(reg, str) and isinstance(entry, dict):
+            token = entry.get("auth")
+            if isinstance(token, str) and token:
+                auths[reg] = {"auth": token}
+
+    cred_helpers = data.get("credHelpers") if isinstance(data.get("credHelpers"), dict) else {}
+    creds_store = data.get("credsStore") if isinstance(data.get("credsStore"), str) else ""
+    targets: dict[str, str] = {}
+    for reg, helper in cred_helpers.items():
+        if isinstance(reg, str) and isinstance(helper, str) and helper and reg not in auths:
+            targets[reg] = helper
+    if creds_store:
+        for reg in list(raw_auths) + ["ghcr.io"]:
+            if isinstance(reg, str) and reg not in auths and reg not in targets:
+                targets[reg] = creds_store
+
+    for reg, helper in targets.items():
+        creds = await _query_docker_credential_helper(helper, reg)
+        if creds is not None:
+            auths[reg] = {"auth": _encode_basic_auth(*creds)}
+    return auths
+
+
+async def _resolve_workstation_registry_auth() -> str | None:
+    """Resolve minimal ephemeral Docker config JSON from workstation credentials, or None."""
+    if os.environ.get("INFRA_AGENT_REGISTRY_AUTH", "").strip() == "0":
+        return None
+    auths = await _load_docker_config_auths()
+    if "ghcr.io" not in auths:
+        gh_token = await _run_local_cred_cmd(
+            ["gh", "auth", "token"], extra_env={"GH_PROMPT_DISABLED": "1"}
+        )
+        if gh_token:
+            auths["ghcr.io"] = {"auth": _encode_basic_auth("x-access-token", gh_token)}
+    if not auths:
+        return None
+    payload = json.dumps({"auths": auths}, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > _DOCKER_AUTH_MAX_BYTES:
+        if "ghcr.io" in auths:
+            payload = json.dumps({"auths": {"ghcr.io": auths["ghcr.io"]}}, separators=(",", ":"))
+        if len(payload.encode("utf-8")) > _DOCKER_AUTH_MAX_BYTES:
+            return None
+    return payload
 
 
 def _max_output_chars() -> int:
@@ -485,8 +607,20 @@ async def stack_apply(
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
     timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
+    auth_payload = (
+        await _resolve_workstation_registry_auth()
+        if action in ("pull", "pull-up")
+        else None
+    )
+    remote_cmd = (
+        f"stack-apply {stack} {action} with-auth"
+        if auth_payload is not None
+        else f"stack-apply {stack} {action}"
+    )
     try:
-        return await _run_remote(cfg, f"stack-apply {stack} {action}", timeout_s=timeout_s)
+        return await _run_remote(
+            cfg, remote_cmd, stdin_data=auth_payload, timeout_s=timeout_s
+        )
     except RuntimeError as exc:
         if action in ("pull", "pull-up") and _REGISTRY_AUTH_ERROR_RE.search(str(exc)):
             unchanged = " Running containers were left untouched." if action == "pull-up" else ""

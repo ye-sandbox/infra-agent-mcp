@@ -62,6 +62,8 @@ def ssh(monkeypatch, tmp_path):
     cfg = tmp_path / "hosts.yaml"
     cfg.write_text(HOSTS)
     monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+    monkeypatch.setenv("INFRA_AGENT_REGISTRY_AUTH", "0")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "no-docker"))
     state = {"proc": FakeProc(b"ok"), "calls": [], "stdin_modes": []}
 
     async def fake_exec(*cmd, **kwargs):
@@ -776,3 +778,44 @@ def test_stack_apply_pull_registry_auth_hint(ssh) -> None:
     with pytest.raises(RuntimeError, match="network timeout") as plain_exc:
         run(server.stack_apply("worker", "app", "pull-up"))
     assert "Registry authentication failed" not in str(plain_exc.value)
+
+
+def test_stack_apply_with_ephemeral_registry_auth(ssh, monkeypatch, tmp_path) -> None:
+    import base64
+    import json
+
+    monkeypatch.delenv("INFRA_AGENT_REGISTRY_AUTH")
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir()
+    (docker_dir / "config.json").write_text(
+        json.dumps({"auths": {"ghcr.io": {"auth": "dXNlcjpwYXQ="}}})
+    )
+    monkeypatch.setenv("DOCKER_CONFIG", str(docker_dir))
+
+    run(server.stack_apply("worker", "app", "pull-up"))
+    assert ssh["calls"][-1][-1] == "stack-apply app pull-up with-auth"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert json.loads(ssh["proc"].stdin_received.decode("utf-8")) == {
+        "auths": {"ghcr.io": {"auth": "dXNlcjpwYXQ="}}
+    }
+
+    # `up` does not request or pipe registry auth.
+    run(server.stack_apply("worker", "app", "up"))
+    assert ssh["calls"][-1][-1] == "stack-apply app up"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.DEVNULL
+
+    # Fallback to `gh auth token` when Docker config is missing.
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "missing-docker"))
+
+    async def fake_gh_token(cmd, *, stdin_text=None, extra_env=None):
+        if cmd == ["gh", "auth", "token"]:
+            return "ghp_test_token_123"
+        return None
+
+    monkeypatch.setattr(server, "_run_local_cred_cmd", fake_gh_token)
+    run(server.stack_apply("worker", "app", "pull"))
+    assert ssh["calls"][-1][-1] == "stack-apply app pull with-auth"
+    expected_auth = base64.b64encode(b"x-access-token:ghp_test_token_123").decode("ascii")
+    assert json.loads(ssh["proc"].stdin_received.decode("utf-8")) == {
+        "auths": {"ghcr.io": {"auth": expected_auth}}
+    }
