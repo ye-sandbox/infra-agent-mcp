@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -61,6 +62,10 @@ _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
 _SSH_TIMEOUT_S = 60
 _SSH_BUILD_TIMEOUT_S = 180
 _BUILD_STACK_ACTIONS = ("build", "up-build", "deploy")
+_REGISTRY_AUTH_ERROR_RE = re.compile(
+    r"unauthorized|authentication required|denied|pull access denied",
+    re.IGNORECASE,
+)
 
 
 def _max_output_chars() -> int:
@@ -480,7 +485,18 @@ async def stack_apply(
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
     timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
-    return await _run_remote(cfg, f"stack-apply {stack} {action}", timeout_s=timeout_s)
+    try:
+        return await _run_remote(cfg, f"stack-apply {stack} {action}", timeout_s=timeout_s)
+    except RuntimeError as exc:
+        if action in ("pull", "pull-up") and _REGISTRY_AUTH_ERROR_RE.search(str(exc)):
+            unchanged = " Running containers were left untouched." if action == "pull-up" else ""
+            raise RuntimeError(
+                f"{exc}\nHint: Registry authentication failed while pulling images for stack "
+                f"'{stack}' on '{cfg.name}'.{unchanged} Make the package public or update "
+                "registry credentials on the host (e.g. `docker login` with `read:packages` "
+                "for GHCR), then retry."
+            ) from exc
+        raise
 
 
 @mcp.tool(annotations=_WRITE)

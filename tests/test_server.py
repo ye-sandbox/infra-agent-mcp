@@ -757,3 +757,22 @@ def test_stack_env_set_blind_pipes_and_never_returns_secrets(ssh, tmp_path) -> N
     with pytest.raises(PolicyError, match="not found"):
         run(server.stack_env_set("worker", "app", str(tmp_path / "missing.env")))
     assert len(ssh["calls"]) == before
+
+
+def test_stack_apply_pull_registry_auth_hint(ssh) -> None:
+    ssh["proc"] = FakeProc(
+        b"",
+        err=b"Error response from daemon: error from registry: unauthorized\n",
+        rc=1,
+    )
+    with pytest.raises(RuntimeError, match="Running containers were left untouched"):
+        run(server.stack_apply("worker", "app", "pull-up"))
+
+    with pytest.raises(RuntimeError, match="Registry authentication failed") as exc_info:
+        run(server.stack_apply("worker", "app", "pull"))
+    assert "Running containers were left untouched" not in str(exc_info.value)
+
+    ssh["proc"] = FakeProc(b"", err=b"network timeout\n", rc=1)
+    with pytest.raises(RuntimeError, match="network timeout") as plain_exc:
+        run(server.stack_apply("worker", "app", "pull-up"))
+    assert "Registry authentication failed" not in str(plain_exc.value)

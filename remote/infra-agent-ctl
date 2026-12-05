@@ -533,9 +533,15 @@ case "$subcmd" in
                         [[ -z "$img" ]] && continue
                         local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$img" 2>/dev/null || true)
                         [[ -n "$local_digests" ]] || continue
-                        if ! remote_manifest=$(docker buildx imagetools inspect "$img" 2>/dev/null); then
-                            if ! remote_manifest=$(docker manifest inspect -v "$img" 2>/dev/null); then
-                                image_col="registry-err"
+                        buildx_out=""
+                        if ! remote_manifest=$(docker buildx imagetools inspect "$img" 2>&1); then
+                            buildx_out="$remote_manifest"
+                            if ! remote_manifest=$(docker manifest inspect -v "$img" 2>&1); then
+                                if printf '%s\n%s\n' "$buildx_out" "$remote_manifest" | grep -qiE 'unauthorized|authentication required|denied|401'; then
+                                    image_col="registry-no-auth"
+                                else
+                                    image_col="registry-err"
+                                fi
                                 break
                             fi
                         fi
@@ -574,6 +580,8 @@ case "$subcmd" in
                 status_col="git-diverged"
             elif [[ "$image_col" == "update-available" ]]; then
                 status_col="update-image"
+            elif [[ "$image_col" == "registry-no-auth" ]]; then
+                status_col="registry-no-auth"
             elif [[ "$image_col" == "registry-err" ]]; then
                 status_col="registry-err"
             elif [[ "$git_col" == no-auth* ]]; then

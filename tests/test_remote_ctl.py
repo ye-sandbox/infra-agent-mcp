@@ -926,6 +926,10 @@ if [[ "$1" == "image" && "$2" == "inspect" ]]; then
     exit 0
 fi
 if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
+    if [[ "${FAKE_REGISTRY_NO_AUTH:-0}" == "1" ]]; then
+        echo "ERROR: manifest request 401 Unauthorized" >&2
+        exit 1
+    fi
     if [[ "${FAKE_REGISTRY_ERR:-0}" == "1" ]]; then
         echo "error inspecting" >&2
         exit 1
@@ -938,6 +942,10 @@ if [[ "$1" == "buildx" && "$2" == "imagetools" && "$3" == "inspect" ]]; then
     exit 0
 fi
 if [[ "$1" == "manifest" && "$2" == "inspect" ]]; then
+    if [[ "${FAKE_REGISTRY_NO_AUTH:-0}" == "1" ]]; then
+        echo "errors: unauthorized: authentication required" >&2
+        exit 1
+    fi
     if [[ "${FAKE_REGISTRY_ERR:-0}" == "1" ]]; then
         echo "error inspecting manifest" >&2
         exit 1
@@ -1006,6 +1014,17 @@ def test_stack_updates_registry_and_errors(env, tmp_path) -> None:
     )
     assert r_err.returncode == 0
     assert r_err.stdout.strip().splitlines()[1] == "synced\t2/2\tsynced\tregistry-err\tregistry-err"
+
+    r_no_auth, _ = _call_bootstrap(
+        env,
+        "stack-updates registry synced",
+        extra_env={"FAKE_REGISTRY_NO_AUTH": "1"},
+    )
+    assert r_no_auth.returncode == 0
+    assert (
+        r_no_auth.stdout.strip().splitlines()[1]
+        == "synced\t2/2\tsynced\tregistry-no-auth\tregistry-no-auth"
+    )
 
     r_ls_err, _ = _call_bootstrap(
         env,
