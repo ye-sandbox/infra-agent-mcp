@@ -15,7 +15,8 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
-*(archived to `.agent/ARCHIVE.md` at `v0.1.0`)*
+| [16.1] | Surface registry auth errors (`registry-no-auth` and `stack_apply` hints) | `b9fdec3` | 2026-12-05 |
+*(prior entries archived to `.agent/ARCHIVE.md` at `v0.1.0`)*
 
 ---
 
