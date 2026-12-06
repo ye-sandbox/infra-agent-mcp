@@ -15,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [17.1] | Local JSONL audit logging (`INFRA_AGENT_AUDIT_LOG`) and `audit_summary` tool | `7495cbe` | 2026-12-06 |
 | [16.2] | Ephemeral workstation registry auth for `stack_apply` (`pull` / `pull-up`) | `4540e9e` | 2026-12-05 |
 | [16.1] | Surface registry auth errors (`registry-no-auth` and `stack_apply` hints) | `b9fdec3` | 2026-12-05 |
 *(prior entries archived to `.agent/ARCHIVE.md` at `v0.1.0`)*
