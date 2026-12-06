@@ -101,6 +101,8 @@ deploy/update-all.sh --targets deploy/targets.conf
 | `INFRA_AGENT_MODE` | Global operation mode: `observer` (read-only), `supervised` (require `confirm=True` on all mutations), `standard` (per-tier defaults), `autonomous` (auto-registers bootstrapped stacks while preserving `[P0]` guardrails) | `standard` | No |
 | `INFRA_AGENT_MAX_OUTPUT_CHARS` | Maximum character length returned per remote command before truncation | `32000` | No |
 | `INFRA_AGENT_AUDIT_LOG` | Path to local metadata-only JSONL audit log (`off`/`0`/`false` disables) | `<hosts_dir>/audit.jsonl` | No |
+| `INFRA_AGENT_CHECK_STATE` | Default state file path for `infra-agent-check` zero-token cron gate | `<hosts_dir>/check_state.json` | No |
+| `INFRA_AGENT_CHECK_COOLDOWN` | Seconds before `infra-agent-check` re-alerts on unchanged active findings | `21600` | No |
 
 ### Host Inventory (`hosts.yaml`)
 
@@ -158,16 +160,18 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `audit_summary` | Read-only | `since_hours=168`, `host=""` | *(local JSONL)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
 | `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
+| `fleet_triage` | Read-only | `hosts: list[str] \| None = None`, `verbose=False` | `triage [verbose]` *(parallel across hosts)* |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
 | `pve_template_list` | Read-only | `host: str`, `storage: str = ""` | `pve-template-list [storage]` (VM templates via `qm` without `description`/`sshkeys`/`cipassword` + `pvesm list` `iso,vztmpl,images`) |
 | `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
 | `pve_notes_get` | Read-only | `host: str`, `vmid: int` | `pve-notes-get` |
 | `host_network` | Read-only | `host: str`, `include_firewall=False` | `network-status [firewall]` |
-| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
-| `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
+| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50`, `since=""`, `errors_only=False`, `grep=""` | `docker-logs` / `journal` *(with optional remote filtering)* |
+| `stack_logs` | Read-only | `host`, `stack`, `lines=100`, `since=""`, `errors_only=False`, `grep=""` | `stack-logs` *(with optional remote filtering)* |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
 | `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (compact TSV drift/sync table across `allowed_stacks`; resolves `no-auth(<sha>)` locally via `stack_repos`; `180s` timeout if `check_registry=True`) |
+| `fleet_updates` | Read-only | `hosts: list[str] \| None = None`, `check_registry=False` | `stack-updates` *(parallel consolidated TSV across hosts)* |
 | `stack_apply` | Destructive | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` timeout for build/deploy; `down` never drops volumes and always requires `confirm=True`) |
 | `stack_sync` | Destructive | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False` | `stack-sync` (`180s` timeout; creates local git bundle max 50 MiB, pipes over `stdin`, `merge --ff-only`, optionally rebuilds) |
 | `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` timeout; clones repo, pipes local git bundle max 50 MiB, or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf` + `hosts.generated.yaml`, rolls back on failure) |
@@ -178,6 +182,18 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 | `self_update` | Destructive | `host`, `confirm=False` | `self-update` (downloads `remote/infra-agent-ctl` from pinned GitHub raw URL, validates `bash -n`, atomically replaces; requires `confirm=True`) |
+
+### Zero-Token Cron Pre-Check (`infra-agent-check`)
+
+For scheduled agent pipelines (such as Hermes Agent cron gates), `infra-agent-check` inspects the fleet deterministically with **0 LLM tokens** and outputs `{"wakeAgent": false}` when nothing actionable changed, or a compact secret-redacted JSON diff when new failures, stack drift, or new listening sockets appear:
+
+```bash
+# Seed current state as baseline without waking the agent
+uv run infra-agent-check --hosts /opt/infra-agent-mcp/hosts.yaml --network --init-baseline
+
+# Run hourly cron gate (emits {"wakeAgent": false} unless new/recurring issues appear)
+uv run infra-agent-check --hosts /opt/infra-agent-mcp/hosts.yaml --network
+```
 
 ### Deployment Workflows
 

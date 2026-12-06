@@ -137,18 +137,21 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | Tool | Anotação | Parâmetros | Subcomando Remoto |
 |---|---|---|---|
 | `list_hosts` | Read-only | *(nenhum)* | *(YAML local)* |
+| `audit_summary` | Read-only | `since_hours=168`, `host=""` | *(JSONL local)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
 | `pve_guest_action` | Destrutiva | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
 | `pve_snapshot_action` | Destrutiva | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` exigem prefixo `agent-`) |
 | `pve_notes_get` | Read-only | `host: str`, `vmid: int` | `pve-notes-get` |
 | `pve_notes_set` | Destrutiva | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, máx. 16 KB, falha fechado se houver segredos) |
-| `service_triage` | Read-only | `host: str` | `triage` |
+| `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
+| `fleet_triage` | Read-only | `hosts: list[str] \| None = None`, `verbose=False` | `triage [verbose]` *(paralelo na frota)* |
 | `pve_status` | Read-only | `host: str` | `pve-status` |
-| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50` | `docker-logs` / `journal` |
-| `stack_logs` | Read-only | `host`, `stack`, `lines=100` | `stack-logs` |
+| `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50`, `since=""`, `errors_only=False`, `grep=""` | `docker-logs` / `journal` *(com filtros remotos opcionais)* |
+| `stack_logs` | Read-only | `host`, `stack`, `lines=100`, `since=""`, `errors_only=False`, `grep=""` | `stack-logs` *(com filtros remotos opcionais)* |
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
 | `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (tabela TSV de drift/sync em `allowed_stacks`; resolve `no-auth(<sha>)` localmente via `stack_repos`; `180s` se `check_registry=True`) |
+| `fleet_updates` | Read-only | `hosts: list[str] \| None = None`, `check_registry=False` | `stack-updates` *(TSV consolidado em paralelo na frota)* |
 | `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` de timeout para build/deploy; `down` nunca remove volumes e sempre exige `confirm=True`) |
 | `stack_sync` | Destrutiva | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False` | `stack-sync` (`180s` de timeout; gera bundle Git local máx. 50 MiB, envia via `stdin`, `merge --ff-only` e opcionalmente faz build) |
 | `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` de timeout; clona repo, envia bundle Git local máx. 50 MiB ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` + `hosts.generated.yaml` e faz rollback em falha) |

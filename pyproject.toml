@@ -17,6 +17,7 @@ dev = [
 
 [project.scripts]
 infra-agent-mcp = "infra_agent_mcp.server:main"
+infra-agent-check = "infra_agent_mcp.check:main"
 
 [build-system]
 requires = ["hatchling"]
