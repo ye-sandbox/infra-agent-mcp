@@ -15,6 +15,9 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [18.3] | Zero-token CLI pre-check (`infra-agent-check`) for Hermes cron gates | `95851a4` | 2026-12-06 |
+| [18.2] | Server-side log filtering (`since`, `errors_only`, `grep`) in `service_logs` and `stack_logs` | `14420a1` | 2026-12-06 |
+| [18.1] | Fleet-wide read-only tools (`fleet_triage`, `fleet_updates`) | `14420a1` | 2026-12-06 |
 | [17.1] | Local JSONL audit logging (`INFRA_AGENT_AUDIT_LOG`) and `audit_summary` tool | `7495cbe` | 2026-12-06 |
 | [16.2] | Ephemeral workstation registry auth for `stack_apply` (`pull` / `pull-up`) | `4540e9e` | 2026-12-05 |
 | [16.1] | Surface registry auth errors (`registry-no-auth` and `stack_apply` hints) | `b9fdec3` | 2026-12-05 |
