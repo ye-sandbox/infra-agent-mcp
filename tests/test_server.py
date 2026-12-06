@@ -819,3 +819,35 @@ def test_stack_apply_with_ephemeral_registry_auth(ssh, monkeypatch, tmp_path) ->
     assert json.loads(ssh["proc"].stdin_received.decode("utf-8")) == {
         "auths": {"ghcr.io": {"auth": expected_auth}}
     }
+
+
+def test_audit_logging_and_summary(ssh, monkeypatch, tmp_path):
+    import json
+
+    audit_file = tmp_path / "custom-audit.jsonl"
+    monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", str(audit_file))
+
+    run(server.host_vitals("worker"))
+    with pytest.raises(PolicyError):
+        run(server.stack_apply("vault", "vw", "up"))
+    ssh["proc"] = RuntimeError("ssh down")
+    with pytest.raises(RuntimeError):
+        run(server.service_triage("worker"))
+
+    lines = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert [(entry["tool"], entry["host"], entry["status"]) for entry in lines] == [
+        ("host_vitals", "worker", "ok"),
+        ("stack_apply", "vault", "denied"),
+        ("service_triage", "worker", "error"),
+    ]
+    # Metadata-only: secrets or payloads are never recorded.
+    assert set(lines[0].keys()) == {"ts", "tool", "host", "status", "duration_ms", "output_chars"}
+
+    summary = run(server.audit_summary())
+    assert "total=3\tok=1\tdenied=1\terror=1" in summary
+    assert "host_vitals\t1\t1\t0\t0" in summary
+    assert "stack_apply\t1\t0\t1\t0" in summary
+    assert "service_triage\t1\t0\t0\t1" in summary
+
+    monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", "off")
+    assert "disabled" in run(server.audit_summary())

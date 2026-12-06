@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
+import inspect
 import json
 import os
 import re
 import tempfile
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, ParamSpec, TypeVar
 from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from infra_agent_mcp.audit import (
+    AuditStatus,
+    record_audit_event,
+    resolve_audit_log_path,
+    summarize_audit,
+)
 from infra_agent_mcp.policy import (
     _DOCKER_AUTH_MAX_BYTES,
     _ENV_FILE_MAX_BYTES,
@@ -60,6 +70,56 @@ mcp = FastMCP("infra-agent-mcp", instructions=INSTRUCTIONS)
 
 _READ = ToolAnnotations(readOnlyHint=True)
 _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False)
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _audited_tool(
+    annotations: ToolAnnotations,
+) -> Callable[[Callable[_P, Awaitable[_R]]], Callable[_P, Awaitable[_R]]]:
+    """Register an async MCP tool and record metadata-only audit events."""
+
+    def decorator(fn: Callable[_P, Awaitable[_R]]) -> Callable[_P, Awaitable[_R]]:
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
+            bound = sig.bind_partial(*args, **kwargs)
+            raw_host = bound.arguments.get("host")
+            host_name = raw_host if isinstance(raw_host, str) and raw_host else "-"
+            start = time.monotonic()
+            status: AuditStatus = "ok"
+            output_chars = 0
+            try:
+                result = await fn(*args, **kwargs)
+                output_chars = (
+                    len(result)
+                    if isinstance(result, str)
+                    else len(json.dumps(result, default=str))
+                )
+                return result
+            except PolicyError:
+                status = "denied"
+                raise
+            except Exception:
+                status = "error"
+                raise
+            finally:
+                duration_ms = int((time.monotonic() - start) * 1000)
+                record_audit_event(
+                    resolve_audit_log_path(_DEFAULT_CONFIG),
+                    tool=fn.__name__,
+                    host=host_name,
+                    status=status,
+                    duration_ms=duration_ms,
+                    output_chars=output_chars,
+                )
+
+        mcp.tool(annotations=annotations)(wrapper)
+        return wrapper
+
+    return decorator
 
 _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
 _SSH_TIMEOUT_S = 60
@@ -423,7 +483,7 @@ def _require_stack(cfg: HostConfig, stack: str) -> None:
         )
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def list_hosts() -> list[dict[str, object]]:
     """List configured infrastructure hosts, their permission tiers, operation mode and allowlists."""
     mode = get_operation_mode()
@@ -449,13 +509,13 @@ async def list_hosts() -> list[dict[str, object]]:
     ]
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def host_vitals(host: str) -> str:
     """Check uptime, CPU count, RAM, disk and Docker disk usage on a host."""
     return await _run_remote(_get_host(host), "vitals")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def service_triage(host: str, verbose: bool = False) -> str:
     """Triage a host: failing Docker containers (if installed), failed units/timers, recent OOM kills.
 
@@ -465,13 +525,13 @@ async def service_triage(host: str, verbose: bool = False) -> str:
     return await _run_remote(_get_host(host), cmd)
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def pve_status(host: str) -> str:
     """Proxmox VE overview: VMs (`qm list`), LXC (`pct list`), storage (`pvesm status`), ZFS health."""
     return await _run_remote(_get_host(host), "pve-status")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def pve_template_list(host: str, storage: str = "") -> str:
     """List Proxmox VM templates (`qm`) and ISO/cloud-image/template storage contents (`pvesm`)."""
     cfg = _get_host(host)
@@ -481,7 +541,7 @@ async def pve_template_list(host: str, storage: str = "") -> str:
     return await _run_remote(cfg, "pve-template-list")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def pve_snapshot_list(host: str, vmid: int) -> str:
     """List Proxmox snapshots (`qm/pct listsnapshot`) for a VM or LXC container."""
     cfg = _get_host(host)
@@ -489,7 +549,7 @@ async def pve_snapshot_list(host: str, vmid: int) -> str:
     return await _run_remote(cfg, f"pve-snapshot-list {vmid}")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def pve_notes_get(host: str, vmid: int) -> str:
     """Read Proxmox guest notes (`description` from `qm/pct config`), URL-decoded and redacted."""
     cfg = _get_host(host)
@@ -500,7 +560,7 @@ async def pve_notes_get(host: str, vmid: int) -> str:
     return _truncate(redact_secrets(unquote(raw.rstrip("\r\n"))))
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def host_network(host: str, include_firewall: bool = False) -> str:
     """Network exposure overview: listening sockets (`ss -tulpn`), ufw and fail2ban status.
 
@@ -510,7 +570,7 @@ async def host_network(host: str, include_firewall: bool = False) -> str:
     return await _run_remote(_get_host(host), cmd)
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def service_logs(
     host: str,
     target: str,
@@ -536,7 +596,7 @@ async def service_logs(
     return await _run_remote(cfg, f"docker-logs {target} {bounded}", keep_tail=True)
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def unit_status(host: str, unit: str) -> str:
     """Show `systemctl status` (state, PID, memory, last exit) for an allowlisted systemd unit."""
     cfg = _get_host(host)
@@ -549,7 +609,7 @@ async def unit_status(host: str, unit: str) -> str:
     return await _run_remote(cfg, f"unit-status {unit}")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def stack_logs(host: str, stack: str, lines: int = 100) -> str:
     """Fetch recent, secret-redacted `docker compose logs` for an allowlisted stack."""
     cfg = _get_host(host)
@@ -558,7 +618,7 @@ async def stack_logs(host: str, stack: str, lines: int = 100) -> str:
     return await _run_remote(cfg, f"stack-logs {stack} {bounded}", keep_tail=True)
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def stack_plan(host: str, stack: str) -> str:
     """Validate Docker Compose config and inspect git/container state without mutating."""
     cfg = _get_host(host)
@@ -566,7 +626,7 @@ async def stack_plan(host: str, stack: str) -> str:
     return await _run_remote(cfg, f"stack-plan {stack}")
 
 
-@mcp.tool(annotations=_READ)
+@_audited_tool(annotations=_READ)
 async def stack_updates(host: str, check_registry: bool = False) -> str:
     """Check batch git/image drift and container sync across all allowlisted stacks on a host.
 
@@ -589,7 +649,7 @@ async def stack_updates(host: str, check_registry: bool = False) -> str:
     return await _resolve_no_auth_git_updates(cfg, raw)
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def stack_apply(
     host: str,
     stack: str,
@@ -633,7 +693,7 @@ async def stack_apply(
         raise
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def stack_bootstrap(
     host: str,
     root: str,
@@ -693,7 +753,7 @@ async def stack_bootstrap(
     return out
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def stack_sync(
     host: str,
     stack: str,
@@ -739,7 +799,7 @@ def _read_env_file(env_file: str) -> str:
         raise PolicyError("env_file must be valid UTF-8.") from exc
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def stack_env_set(
     host: str,
     stack: str,
@@ -759,7 +819,7 @@ async def stack_env_set(
     return "\n".join(f"{k}=[SET]" for k in keys)
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def docker_prune(host: str, confirm: bool = False) -> str:
     """Remove dangling images and build cache only (never volumes, networks or containers)."""
     cfg = _get_host(host)
@@ -767,7 +827,7 @@ async def docker_prune(host: str, confirm: bool = False) -> str:
     return await _run_remote(cfg, "docker-prune")
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def unit_restart(host: str, unit: str, confirm: bool = False) -> str:
     """Restart an allowlisted systemd unit (restart_units); critical hosts require confirm=True."""
     cfg = _get_host(host)
@@ -775,7 +835,7 @@ async def unit_restart(host: str, unit: str, confirm: bool = False) -> str:
     return await _run_remote(cfg, f"unit-restart {unit}")
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def pve_guest_action(
     host: str,
     vmid: int,
@@ -788,7 +848,7 @@ async def pve_guest_action(
     return await _run_remote(cfg, f"pve-guest {vmid} {action}")
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def pve_snapshot_action(
     host: str,
     vmid: int,
@@ -805,7 +865,7 @@ async def pve_snapshot_action(
     return await _run_remote(cfg, f"pve-snapshot {vmid} {action} {name}")
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def pve_notes_set(
     host: str,
     vmid: int,
@@ -821,12 +881,22 @@ async def pve_notes_set(
     return await _run_remote(cfg, f"pve-notes-set {vmid}", stdin_data=notes)
 
 
-@mcp.tool(annotations=_WRITE)
+@_audited_tool(annotations=_WRITE)
 async def self_update(host: str, confirm: bool = False) -> str:
     """Update remote infra-agent-ctl from the pinned GitHub raw URL (requires confirm=True)."""
     cfg = _get_host(host)
     check_self_update(cfg, confirm)
     return await _run_remote(cfg, "self-update")
+
+
+@mcp.tool(annotations=_READ)
+async def audit_summary(since_hours: int = 168, host: str = "") -> str:
+    """Summarize local MCP tool invocations (counts, denials, errors, duration, output chars)."""
+    return summarize_audit(
+        resolve_audit_log_path(_DEFAULT_CONFIG),
+        since_hours=since_hours,
+        host=host,
+    )
 
 
 def main() -> None:

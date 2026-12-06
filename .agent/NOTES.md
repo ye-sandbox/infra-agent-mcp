@@ -21,6 +21,7 @@
 | MCP Tool (`server.py`) | Remote Command (`infra-agent-ctl`) | Tier Policy (`policy.py`) | Notes |
 |---|---|---|---|
 | `list_hosts()` | *(local YAML only)* | All tiers | Reads `INFRA_AGENT_HOSTS` (default `hosts.yaml`). |
+| `audit_summary(since_hours, host)` | *(local JSONL only)* | All tiers | Summarizes `INFRA_AGENT_AUDIT_LOG` (default `<hosts_dir>/audit.jsonl`, `off` disables) as compact TSV (`TOOL`, `HOST`, `ok`/`denied`/`error`, `duration_ms`, `output_chars`). |
 | `host_vitals(host)` | `vitals` | All tiers | Read-only (`uptime`, `nproc`, `free -h`, `df -h`, `docker system df`). |
 | `service_triage(host, verbose)` | `triage [verbose]` | All tiers | Read-only (`restarting`/`exited`, `unhealthy`, `running` count or `verbose` TSV without `Image`, `systemctl --failed`, failed timers, 24h kernel OOM kills; container checks skipped if Docker is absent). |
 | `service_logs(host, target, source, lines)` | `docker-logs <target> <lines>` / `journal <target> <lines>` | All tiers | `lines` clamped `1..500`; `journal` requires `target in allowed_units`. |

@@ -100,6 +100,7 @@ deploy/update-all.sh --targets deploy/targets.conf
 | `INFRA_AGENT_HOSTS` | Path to the YAML host inventory and tier policy file | `hosts.yaml` | No |
 | `INFRA_AGENT_MODE` | Global operation mode: `observer` (read-only), `supervised` (require `confirm=True` on all mutations), `standard` (per-tier defaults), `autonomous` (auto-registers bootstrapped stacks while preserving `[P0]` guardrails) | `standard` | No |
 | `INFRA_AGENT_MAX_OUTPUT_CHARS` | Maximum character length returned per remote command before truncation | `32000` | No |
+| `INFRA_AGENT_AUDIT_LOG` | Path to local metadata-only JSONL audit log (`off`/`0`/`false` disables) | `<hosts_dir>/audit.jsonl` | No |
 
 ### Host Inventory (`hosts.yaml`)
 
@@ -154,6 +155,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | Tool | Annotation | Parameters | Remote Subcommand |
 |---|---|---|---|
 | `list_hosts` | Read-only | *(none)* | *(local YAML)* |
+| `audit_summary` | Read-only | `since_hours=168`, `host=""` | *(local JSONL)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
 | `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
