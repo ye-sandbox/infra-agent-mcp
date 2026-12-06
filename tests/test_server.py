@@ -851,3 +851,124 @@ def test_audit_logging_and_summary(ssh, monkeypatch, tmp_path):
 
     monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", "off")
     assert "disabled" in run(server.audit_summary())
+
+
+def test_fleet_triage_compacts_healthy_and_isolates_failures(ssh, monkeypatch, tmp_path) -> None:
+    import json
+
+    audit_file = tmp_path / "fleet-audit.jsonl"
+    monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", str(audit_file))
+
+    healthy_triage = (
+        b"=== FAILED CONTAINERS (restarting/exited) ===\n\n"
+        b"=== UNHEALTHY CONTAINERS ===\n\n"
+        b"=== RUNNING CONTAINERS ===\nrunning: 14 containers (pass verbose=True to list)\n"
+        b"=== FAILED SYSTEMD UNITS ===\nUNIT LOAD ACTIVE SUB DESCRIPTION\n\n0 loaded units listed.\n"
+        b"=== FAILED TIMERS ===\nUNIT LOAD ACTIVE SUB DESCRIPTION\n\n0 loaded units listed.\n"
+        b"=== RECENT OOM KILLS (24h) ===\n-- No entries --\n"
+    )
+    degraded_triage = (
+        b"=== FAILED CONTAINERS (restarting/exited) ===\n"
+        b"api\tRestarting (1) 2 minutes ago\trestarting\n"
+        b"=== UNHEALTHY CONTAINERS ===\n\n"
+        b"=== RUNNING CONTAINERS ===\nrunning: 5 containers (pass verbose=True to list)\n"
+        b"=== FAILED SYSTEMD UNITS ===\nUNIT LOAD ACTIVE SUB DESCRIPTION\n\n0 loaded units listed.\n"
+        b"=== FAILED TIMERS ===\nUNIT LOAD ACTIVE SUB DESCRIPTION\n\n0 loaded units listed.\n"
+        b"=== RECENT OOM KILLS (24h) ===\n-- No entries --\n"
+    )
+
+    async def fake_exec(*cmd, **kwargs):
+        ssh["calls"].append(list(cmd))
+        ssh["stdin_modes"].append(kwargs.get("stdin"))
+        target = cmd[-2]
+        if target == "worker-ssh":
+            return FakeProc(degraded_triage)
+        if target == "core-ssh":
+            return FakeProc(healthy_triage)
+        return FakeProc(b"", b"ssh: connect to host vault-ssh: Connection timed out", rc=255)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    out = run(server.fleet_triage())
+    lines = out.splitlines()
+    assert lines[0] == (
+        "HOST\tTIER\tFAILED_CT\tUNHEALTHY\tRUNNING\tFAILED_UNITS\tFAILED_TIMERS\tOOM_24H\tSTATUS"
+    )
+    assert "worker\toperational\t1\t0\t5\t0\t0\t0\tdegraded" in out
+    assert "core\tcritical\t0\t0\t14\t0\t0\t0\tok" in out
+    assert "vault\tsensitive\t-\t-\t-\t-\t-\t-\terror" in out
+    assert "=== worker ===" in out
+    assert "api\tRestarting (1) 2 minutes ago\trestarting" in out
+    assert "=== core ===" not in out
+    assert "0 loaded units listed" not in out
+    assert "=== vault (error) ===" in out
+
+    with pytest.raises(PolicyError, match="Unknown host 'ghost'"):
+        run(server.fleet_triage(hosts=["worker", "ghost"]))
+
+    events = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+    assert events[0]["tool"] == "fleet_triage"
+    assert events[0]["host"] == "fleet"
+
+
+def test_fleet_updates_merges_hosts_and_skips_empty_stacks(ssh, monkeypatch, tmp_path) -> None:
+    cfg = tmp_path / "hosts-fleet.yaml"
+    cfg.write_text(
+        """
+hosts:
+  pve:
+    ssh_host: pve-ssh
+    tier: operational
+  worker:
+    ssh_host: worker-ssh
+    tier: operational
+    allowed_stacks: [app]
+  core:
+    ssh_host: core-ssh
+    tier: critical
+    allowed_stacks: [mon]
+"""
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+
+    async def fake_exec(*cmd, **kwargs):
+        ssh["calls"].append(list(cmd))
+        ssh["stdin_modes"].append(kwargs.get("stdin"))
+        target = cmd[-2]
+        if target == "worker-ssh":
+            return FakeProc(b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t2/2\tsynced\tin-sync\tok\n")
+        if target == "core-ssh":
+            return FakeProc(
+                b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\nmon\t1/2\tbehind(aa->bb)\tin-sync\tdegraded\n"
+            )
+        raise AssertionError(f"Unexpected ssh target: {target}")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    out = run(server.fleet_updates())
+    assert out == (
+        "HOST\tSTACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n"
+        "worker\tapp\t2/2\tsynced\tin-sync\tok\n"
+        "core\tmon\t1/2\tbehind(aa->bb)\tin-sync\tdegraded"
+    )
+    assert all(call[-2] != "pve-ssh" for call in ssh["calls"])
+
+    out_with_pve = run(server.fleet_updates(hosts=["pve", "worker"]))
+    assert "pve\t-\t-\t-\t-\tno-stacks" in out_with_pve
+    assert "worker\tapp\t2/2\tsynced\tin-sync\tok" in out_with_pve
+
+
+def test_logs_with_filters_and_validation(ssh) -> None:
+    run(server.service_logs("worker", "web", lines=50, since="1h", errors_only=True, grep="502"))
+    assert ssh["calls"][-1][-1] == "docker-logs web 50 since=1h errors=1 grep=502"
+
+    run(server.service_logs("worker", "docker", source="journal", lines=20, since="15m"))
+    assert ssh["calls"][-1][-1] == "journal docker 20 since=15m"
+
+    run(server.stack_logs("worker", "app", lines=100, since="24h", errors_only=True))
+    assert ssh["calls"][-1][-1] == "stack-logs app 100 since=24h errors=1"
+
+    with pytest.raises(PolicyError, match="since"):
+        run(server.service_logs("worker", "web", since="0h"))
+    with pytest.raises(PolicyError, match="grep"):
+        run(server.stack_logs("worker", "app", grep="--help"))

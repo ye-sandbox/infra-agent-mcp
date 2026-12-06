@@ -784,3 +784,21 @@ def test_check_stack_env_set_validation_and_tiers(monkeypatch) -> None:
     monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
     with pytest.raises(PolicyError, match="observer"):
         check_stack_env_set(op, "app", valid_env, confirm=True)
+
+
+def test_validate_since_and_log_grep() -> None:
+    from infra_agent_mcp.policy import validate_log_grep, validate_since
+
+    assert validate_since("") == ""
+    for valid in ("30s", "15m", "1h", "24h", "7d"):
+        assert validate_since(valid) == valid
+    for bad in ("0h", "00m", "-1h", "1h;id", "1w", "10000s", "1 hour"):
+        with pytest.raises(PolicyError):
+            validate_since(bad)
+
+    assert validate_log_grep("") == ""
+    for valid in ("502", "timeout", "ECONNREFUSED", "/api/v1/health", "worker_1:err"):
+        assert validate_log_grep(valid) == valid
+    for bad in ("-e", "--help", "a b", "foo;id", "a*b", "x" * 65):
+        with pytest.raises(PolicyError):
+            validate_log_grep(bad)

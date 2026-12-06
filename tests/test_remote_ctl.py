@@ -123,6 +123,56 @@ def test_stack_logs(env) -> None:
     assert "docker compose logs --tail 30 --timestamps --no-color" in log
 
 
+def test_log_filters_docker_journal_and_stack(env) -> None:
+    (env["bin"] / "docker").write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "docker $*" >> "$FAKE_LOG"\n'
+        'if [[ "$1" == "logs" && "$*" == *"missing"* ]]; then echo "No such container" >&2; exit 1; fi\n'
+        'echo "2026-12-06T12:00:00Z INFO healthcheck ok"\n'
+        'echo "2026-12-06T12:01:00Z ERROR upstream timeout 502"\n'
+    )
+    (env["bin"] / "journalctl").write_text(
+        "#!/usr/bin/env bash\n"
+        'echo "journalctl $*" >> "$FAKE_LOG"\n'
+        'echo "INFO started"\n'
+        'echo "CRITICAL disk full"\n'
+    )
+
+    r, log = call(env, "docker-logs web 50 since=1h errors=1 grep=502")
+    assert r.returncode == 0
+    assert "docker logs --tail 50 --timestamps --since 1h web" in log
+    assert "ERROR upstream timeout 502" in r.stdout
+    assert "INFO healthcheck" not in r.stdout
+
+    # Zero matching lines returns friendly notice without failing.
+    r, _ = call(env, "docker-logs web 50 grep=NOMATCH")
+    assert r.returncode == 0
+    assert "(no matching log lines)" in r.stdout
+
+    # Failing docker command still fails even when errors=1 / grep is set.
+    r, _ = call(env, "docker-logs missing 50 errors=1")
+    assert r.returncode != 0
+
+    r, log = call(env, "journal docker 20 since=15m errors=1")
+    assert r.returncode == 0
+    assert "journalctl -u docker -n 20 --no-pager --since 15 minutes ago" in log
+    assert "CRITICAL disk full" in r.stdout
+    assert "INFO started" not in r.stdout
+
+    r, log = call(env, "stack-logs app 40 since=2d grep=timeout")
+    assert r.returncode == 0
+    assert "docker compose logs --tail 40 --timestamps --no-color --since 2d" in log
+    assert "ERROR upstream timeout 502" in r.stdout
+
+    for bad_cmd in (
+        "docker-logs web 10 since=0h",
+        "docker-logs web 10 grep=-e",
+        "docker-logs web 10 unknown=1",
+    ):
+        r, _ = call(env, bad_cmd)
+        assert r.returncode != 0
+
+
 def test_stack_apply_and_readonly_mode(env) -> None:
     r, log = call(env, "stack-apply app restart")
     assert r.returncode == 0 and "docker compose restart" in log

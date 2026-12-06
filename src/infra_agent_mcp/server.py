@@ -25,6 +25,11 @@ from infra_agent_mcp.audit import (
     resolve_audit_log_path,
     summarize_audit,
 )
+from infra_agent_mcp.parsers import (
+    TriageSummary,
+    parse_stack_updates_tsv,
+    parse_triage_output,
+)
 from infra_agent_mcp.policy import (
     _DOCKER_AUTH_MAX_BYTES,
     _ENV_FILE_MAX_BYTES,
@@ -46,15 +51,17 @@ from infra_agent_mcp.policy import (
     redact_secrets,
     register_bootstrapped_stack,
     validate_identifier,
+    validate_log_grep,
+    validate_since,
     validate_vmid,
 )
 
 INSTRUCTIONS = """\
 Infrastructure tools over restricted SSH. Recommended flow:
 1. list_hosts: discover hosts, tiers, and the stacks/units each one allows.
-2. host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
-3. unit_status / service_logs / stack_logs: inspect logs (output is secret-redacted and truncated).
-4. stack_updates / stack_plan: batch drift/update checks or compose config validation.
+2. fleet_triage / host_vitals / service_triage: diagnose CPU, RAM, disk, failing containers and units.
+3. unit_status / service_logs / stack_logs: inspect logs (optional since/errors_only/grep filters).
+4. fleet_updates / stack_updates / stack_plan: batch drift/update checks or compose config validation.
 5. stack_sync / stack_apply / unit_restart / docker_prune: mutate only when needed.
 
 Tiers:
@@ -86,8 +93,17 @@ def _audited_tool(
         @functools.wraps(fn)
         async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
             bound = sig.bind_partial(*args, **kwargs)
+            bound.apply_defaults()
             raw_host = bound.arguments.get("host")
-            host_name = raw_host if isinstance(raw_host, str) and raw_host else "-"
+            raw_hosts = bound.arguments.get("hosts")
+            if isinstance(raw_host, str) and raw_host:
+                host_name = raw_host
+            elif isinstance(raw_hosts, (list, tuple)) and raw_hosts:
+                host_name = ",".join(str(h) for h in raw_hosts)
+            elif "hosts" in bound.arguments:
+                host_name = "fleet"
+            else:
+                host_name = "-"
             start = time.monotonic()
             status: AuditStatus = "ok"
             output_chars = 0
@@ -277,6 +293,23 @@ def _get_host(host_name: str) -> HostConfig:
             f"Unknown host '{host_name}'. Configured: {', '.join(sorted(hosts))}"
         )
     return hosts[host_name]
+
+
+def _resolve_target_hosts(hosts_arg: list[str] | None) -> list[HostConfig]:
+    """Resolve and validate an optional list of host aliases against hosts.yaml."""
+    all_hosts = load_hosts(_DEFAULT_CONFIG)
+    if not all_hosts:
+        raise PolicyError("No hosts configured.")
+    if not hosts_arg:
+        return list(all_hosts.values())
+    selected: list[HostConfig] = []
+    for name in dict.fromkeys(hosts_arg):
+        if name not in all_hosts:
+            raise PolicyError(
+                f"Unknown host '{name}'. Configured: {', '.join(sorted(all_hosts))}"
+            )
+        selected.append(all_hosts[name])
+    return selected
 
 
 async def _run_remote(
@@ -525,6 +558,65 @@ async def service_triage(host: str, verbose: bool = False) -> str:
     return await _run_remote(_get_host(host), cmd)
 
 
+def _format_triage_issues(host_name: str, summary: TriageSummary, verbose: bool) -> list[str]:
+    """Format only non-empty failure sections (plus running list if verbose=True) for a host."""
+    blocks: list[str] = []
+    sections = (
+        ("failed_containers", summary.failed_containers),
+        ("unhealthy_containers", summary.unhealthy_containers),
+        ("failed_units", summary.failed_units),
+        ("failed_timers", summary.failed_timers),
+        ("oom_kills_24h", summary.oom_kills),
+    )
+    for label, lines in sections:
+        if lines:
+            blocks.append(f"[{label}]")
+            blocks.extend(lines)
+    if verbose and summary.running_lines:
+        blocks.append("[running_containers]")
+        blocks.extend(summary.running_lines)
+    if not blocks:
+        return []
+    return [f"=== {host_name} ===", *blocks]
+
+
+@_audited_tool(annotations=_READ)
+async def fleet_triage(hosts: list[str] | None = None, verbose: bool = False) -> str:
+    """Triage all configured hosts (or a selected subset) in parallel as a compact TSV + issue details.
+
+    Healthy hosts produce only one TSV row (omitting verbose systemctl/OOM boilerplate) to save tokens.
+    """
+    targets = _resolve_target_hosts(hosts)
+    cmd = "triage verbose" if verbose else "triage"
+    results = await asyncio.gather(
+        *(_run_remote(cfg, cmd) for cfg in targets),
+        return_exceptions=True,
+    )
+
+    rows = ["HOST\tTIER\tFAILED_CT\tUNHEALTHY\tRUNNING\tFAILED_UNITS\tFAILED_TIMERS\tOOM_24H\tSTATUS"]
+    details: list[str] = []
+    for cfg, res in zip(targets, results, strict=True):
+        if isinstance(res, BaseException):
+            err = " ".join(redact_secrets(str(res)).splitlines())[:240]
+            rows.append(f"{cfg.name}\t{cfg.tier}\t-\t-\t-\t-\t-\t-\terror")
+            details.extend([f"=== {cfg.name} (error) ===", err])
+            continue
+        summary = parse_triage_output(res)
+        status = "ok" if summary.is_healthy else "degraded"
+        rows.append(
+            f"{cfg.name}\t{cfg.tier}\t{len(summary.failed_containers)}\t"
+            f"{len(summary.unhealthy_containers)}\t{summary.running_count}\t"
+            f"{len(summary.failed_units)}\t{len(summary.failed_timers)}\t"
+            f"{len(summary.oom_kills)}\t{status}"
+        )
+        details.extend(_format_triage_issues(cfg.name, summary, verbose))
+
+    output = "\n".join(rows)
+    if details:
+        output = f"{output}\n\n" + "\n".join(details)
+    return _truncate(redact_secrets(output))
+
+
 @_audited_tool(annotations=_READ)
 async def pve_status(host: str) -> str:
     """Proxmox VE overview: VMs (`qm list`), LXC (`pct list`), storage (`pvesm status`), ZFS health."""
@@ -570,14 +662,37 @@ async def host_network(host: str, include_firewall: bool = False) -> str:
     return await _run_remote(_get_host(host), cmd)
 
 
+def _format_log_cmd(base_cmd: str, since: str, errors_only: bool, grep: str) -> str:
+    """Validate and append optional remote log filter tokens onto a base log command."""
+    parts = [base_cmd]
+    clean_since = validate_since(since)
+    clean_grep = validate_log_grep(grep)
+    if clean_since:
+        parts.append(f"since={clean_since}")
+    if errors_only:
+        parts.append("errors=1")
+    if clean_grep:
+        parts.append(f"grep={clean_grep}")
+    return " ".join(parts)
+
+
 @_audited_tool(annotations=_READ)
 async def service_logs(
     host: str,
     target: str,
     source: Literal["docker", "journal"] = "docker",
     lines: int = 50,
+    since: str = "",
+    errors_only: bool = False,
+    grep: str = "",
 ) -> str:
-    """Fetch bounded, secret-redacted logs from a Docker container or systemd unit."""
+    """Fetch bounded, secret-redacted logs from a Docker container or systemd unit.
+
+    Optional filters reduce token usage before returning output:
+    - since: relative duration like '15m', '1h', '24h', '7d'
+    - errors_only: keep only error/warn/panic/exception/oom lines
+    - grep: case-insensitive fixed-string token (e.g. '502', 'timeout', '/api')
+    """
     cfg = _get_host(host)
     validate_identifier(target, "target")
     bounded = max(1, min(lines, 500))
@@ -587,13 +702,15 @@ async def service_logs(
             raise PolicyError(
                 f"Unit '{target}' not in allowed_units for host '{cfg.name}' (allowed: {allowed})."
             )
-        return await _run_remote(cfg, f"journal {target} {bounded}", keep_tail=True)
+        cmd = _format_log_cmd(f"journal {target} {bounded}", since, errors_only, grep)
+        return await _run_remote(cfg, cmd, keep_tail=True)
     if cfg.allowed_containers and target not in cfg.allowed_containers:
         raise PolicyError(
             f"Container '{target}' not in allowed_containers for host '{cfg.name}' "
             f"(allowed: {', '.join(cfg.allowed_containers)})."
         )
-    return await _run_remote(cfg, f"docker-logs {target} {bounded}", keep_tail=True)
+    cmd = _format_log_cmd(f"docker-logs {target} {bounded}", since, errors_only, grep)
+    return await _run_remote(cfg, cmd, keep_tail=True)
 
 
 @_audited_tool(annotations=_READ)
@@ -610,12 +727,23 @@ async def unit_status(host: str, unit: str) -> str:
 
 
 @_audited_tool(annotations=_READ)
-async def stack_logs(host: str, stack: str, lines: int = 100) -> str:
-    """Fetch recent, secret-redacted `docker compose logs` for an allowlisted stack."""
+async def stack_logs(
+    host: str,
+    stack: str,
+    lines: int = 100,
+    since: str = "",
+    errors_only: bool = False,
+    grep: str = "",
+) -> str:
+    """Fetch recent, secret-redacted `docker compose logs` for an allowlisted stack.
+
+    Optional filters (since, errors_only, grep) filter remotely to minimize token usage.
+    """
     cfg = _get_host(host)
     _require_stack(cfg, stack)
     bounded = max(1, min(lines, 500))
-    return await _run_remote(cfg, f"stack-logs {stack} {bounded}", keep_tail=True)
+    cmd = _format_log_cmd(f"stack-logs {stack} {bounded}", since, errors_only, grep)
+    return await _run_remote(cfg, cmd, keep_tail=True)
 
 
 @_audited_tool(annotations=_READ)
@@ -624,6 +752,20 @@ async def stack_plan(host: str, stack: str) -> str:
     cfg = _get_host(host)
     _require_stack(cfg, stack)
     return await _run_remote(cfg, f"stack-plan {stack}")
+
+
+async def _run_stack_updates_for_host(cfg: HostConfig, check_registry: bool) -> str:
+    """Validate allowed_stacks and execute stack-updates (plus local no-auth resolution) for one host."""
+    for stack in cfg.allowed_stacks:
+        validate_identifier(stack, "stack")
+    mode = "registry" if check_registry else "offline"
+    timeout_s = _SSH_BUILD_TIMEOUT_S if check_registry else _SSH_TIMEOUT_S
+    raw = await _run_remote(
+        cfg,
+        f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}",
+        timeout_s=timeout_s,
+    )
+    return await _resolve_no_auth_git_updates(cfg, raw)
 
 
 @_audited_tool(annotations=_READ)
@@ -637,16 +779,53 @@ async def stack_updates(host: str, check_registry: bool = False) -> str:
     cfg = _get_host(host)
     if not cfg.allowed_stacks:
         raise PolicyError(f"No allowed_stacks configured for host '{cfg.name}'.")
-    for stack in cfg.allowed_stacks:
-        validate_identifier(stack, "stack")
-    mode = "registry" if check_registry else "offline"
-    timeout_s = _SSH_BUILD_TIMEOUT_S if check_registry else _SSH_TIMEOUT_S
-    raw = await _run_remote(
-        cfg,
-        f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}",
-        timeout_s=timeout_s,
+    return await _run_stack_updates_for_host(cfg, check_registry)
+
+
+@_audited_tool(annotations=_READ)
+async def fleet_updates(hosts: list[str] | None = None, check_registry: bool = False) -> str:
+    """Check git/image drift and container sync across all fleet hosts with allowed_stacks in parallel.
+
+    Returns one consolidated TSV table (HOST, STACK, RUNNING, GIT, IMAGE, STATUS).
+    """
+    selected = _resolve_target_hosts(hosts)
+    if hosts:
+        targets = selected
+    else:
+        targets = [cfg for cfg in selected if cfg.allowed_stacks]
+    if not targets:
+        raise PolicyError("No allowed_stacks configured on any target host.")
+    for cfg in targets:
+        for stack in cfg.allowed_stacks:
+            validate_identifier(stack, "stack")
+
+    with_stacks = [cfg for cfg in targets if cfg.allowed_stacks]
+    results = await asyncio.gather(
+        *(_run_stack_updates_for_host(cfg, check_registry) for cfg in with_stacks),
+        return_exceptions=True,
     )
-    return await _resolve_no_auth_git_updates(cfg, raw)
+    by_host = dict(zip([cfg.name for cfg in with_stacks], results, strict=True))
+
+    lines = ["HOST\tSTACK\tRUNNING\tGIT\tIMAGE\tSTATUS"]
+    for cfg in targets:
+        if not cfg.allowed_stacks:
+            lines.append(f"{cfg.name}\t-\t-\t-\t-\tno-stacks")
+            continue
+        res = by_host[cfg.name]
+        if isinstance(res, BaseException):
+            err = " ".join(redact_secrets(str(res)).splitlines())[:200]
+            lines.append(f"{cfg.name}\t-\t-\t-\t-\terror: {err}")
+            continue
+        parsed_rows = parse_stack_updates_tsv(res)
+        if not parsed_rows:
+            lines.append(f"{cfg.name}\t-\t-\t-\t-\tempty")
+            continue
+        for row in parsed_rows:
+            lines.append(
+                f"{cfg.name}\t{row['stack']}\t{row['running']}\t"
+                f"{row['git']}\t{row['image']}\t{row['status']}"
+            )
+    return _truncate(redact_secrets("\n".join(lines)))
 
 
 @_audited_tool(annotations=_WRITE)

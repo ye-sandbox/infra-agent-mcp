@@ -61,6 +61,10 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # INVARIANT: byte cap must stay identical to DOCKER_AUTH_MAX_BYTES in remote/infra-agent-ctl.
 _DOCKER_AUTH_MAX_BYTES = 16_384
 
+# INVARIANT: must stay identical to validate_since() and validate_log_grep() in remote/infra-agent-ctl.
+_LOG_SINCE_RE = re.compile(r"^[0-9]{1,4}[smhd]$")
+_LOG_GREP_RE = re.compile(r"^[a-zA-Z0-9._:/-]+$")
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -413,6 +417,28 @@ def validate_snapshot_name(name: str) -> str:
             f"Invalid snapshot name: '{name}' (must match ^[a-zA-Z][a-zA-Z0-9_-]{{1,39}}$)."
         )
     return name
+
+
+def validate_since(since: str) -> str:
+    """Validate an optional relative log lookback duration such as '15m', '1h', or '7d'."""
+    if not since:
+        return ""
+    if not _LOG_SINCE_RE.match(since) or int(since[:-1]) < 1:
+        raise PolicyError(
+            f"Invalid since duration: '{since}' (expected <1..9999><s|m|h|d>, e.g. '15m', '1h', '7d')."
+        )
+    return since
+
+
+def validate_log_grep(grep: str) -> str:
+    """Validate an optional fixed-string log filter token (no spaces, metacharacters, or leading '-')."""
+    if not grep:
+        return ""
+    if len(grep) > 64 or grep.startswith("-") or not _LOG_GREP_RE.match(grep):
+        raise PolicyError(
+            f"Invalid grep filter: '{grep}' (1..64 chars from [a-zA-Z0-9._:/-], no leading '-')."
+        )
+    return grep
 
 
 _STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down")

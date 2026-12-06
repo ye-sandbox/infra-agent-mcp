@@ -95,6 +95,94 @@ validate_snapshot_name() {
     fi
 }
 
+# INVARIANT: must stay identical to validate_since() in policy.py.
+validate_since() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[0-9]{1,4}[smhd]$ ]] || (( 10#${val%?} < 1 )); then
+        fail "invalid since duration: $val"
+    fi
+}
+
+# INVARIANT: must stay identical to validate_log_grep() in policy.py;
+# forbids whitespace, regex metacharacters, and leading '-' for fixed-string grep -iF.
+validate_log_grep() {
+    local val="$1"
+    if (( ${#val} == 0 || ${#val} > 64 )) || [[ "$val" == -* ]] || [[ ! "$val" =~ ^[a-zA-Z0-9._:/-]+$ ]]; then
+        fail "invalid log grep filter: $val"
+    fi
+}
+
+LOG_SINCE=""
+LOG_ERRORS=0
+LOG_GREP=""
+
+parse_log_filters() {
+    LOG_SINCE=""
+    LOG_ERRORS=0
+    LOG_GREP=""
+    local arg val
+    for arg in "$@"; do
+        case "$arg" in
+            since=*)
+                val="${arg#since=}"
+                validate_since "$val"
+                LOG_SINCE="$val"
+                ;;
+            errors=1)
+                LOG_ERRORS=1
+                ;;
+            grep=*)
+                val="${arg#grep=}"
+                validate_log_grep "$val"
+                LOG_GREP="$val"
+                ;;
+            *)
+                fail "invalid log filter argument: $arg"
+                ;;
+        esac
+    done
+}
+
+since_to_journal() {
+    local val="$1"
+    local num=$((10#${val%?}))
+    case "${val: -1}" in
+        s) echo "${num} seconds ago" ;;
+        m) echo "${num} minutes ago" ;;
+        h) echo "${num} hours ago" ;;
+        d) echo "${num} days ago" ;;
+    esac
+}
+
+run_filtered_logs() {
+    if (( ! LOG_ERRORS )) && [[ -z "$LOG_GREP" ]]; then
+        "$@" 2>&1
+        return
+    fi
+    local tmp_out rc=0
+    tmp_out=$(mktemp)
+    "$@" >"$tmp_out" 2>&1 || rc=$?
+    if (( rc != 0 )); then
+        cat "$tmp_out"
+        rm -f "$tmp_out"
+        return "$rc"
+    fi
+    local matched=0
+    if (( LOG_ERRORS )) && [[ -n "$LOG_GREP" ]]; then
+        grep -iE '(error|err|fatal|panic|critical|exception|traceback|warn|oom|killed)' "$tmp_out" \
+            | grep -iF -- "$LOG_GREP" && matched=1 || true
+    elif (( LOG_ERRORS )); then
+        grep -iE '(error|err|fatal|panic|critical|exception|traceback|warn|oom|killed)' "$tmp_out" \
+            && matched=1 || true
+    else
+        grep -iF -- "$LOG_GREP" "$tmp_out" && matched=1 || true
+    fi
+    rm -f "$tmp_out"
+    if (( ! matched )); then
+        echo "(no matching log lines)"
+    fi
+}
+
 detect_pve_guest() {
     local vmid="$1"
     if command -v qm >/dev/null 2>&1 && qm status "$vmid" >/dev/null 2>&1; then
@@ -393,21 +481,30 @@ case "$subcmd" in
         ;;
 
     docker-logs)
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: docker-logs <container> <lines>"
+        (( ${#args[@]} >= 3 && ${#args[@]} <= 6 )) || fail "usage: docker-logs <container> <lines> [since=<dur>] [errors=1] [grep=<token>]"
         container="${args[1]}"
         lines="${args[2]}"
         validate_ident "$container"
         validate_uint "$lines" 500
-        docker logs --tail "$lines" --timestamps "$container" 2>&1
+        parse_log_filters "${args[@]:3}"
+        docker_cmd=(docker logs --tail "$lines" --timestamps)
+        [[ -n "$LOG_SINCE" ]] && docker_cmd+=(--since "$LOG_SINCE")
+        docker_cmd+=("$container")
+        run_filtered_logs "${docker_cmd[@]}"
         ;;
 
     journal)
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: journal <unit> <lines>"
+        (( ${#args[@]} >= 3 && ${#args[@]} <= 6 )) || fail "usage: journal <unit> <lines> [since=<dur>] [errors=1] [grep=<token>]"
         unit="${args[1]}"
         lines="${args[2]}"
         validate_ident "$unit"
         validate_uint "$lines" 500
-        journalctl -u "$unit" -n "$lines" --no-pager
+        parse_log_filters "${args[@]:3}"
+        journal_cmd=(journalctl -u "$unit" -n "$lines" --no-pager)
+        if [[ -n "$LOG_SINCE" ]]; then
+            journal_cmd+=(--since "$(since_to_journal "$LOG_SINCE")")
+        fi
+        run_filtered_logs "${journal_cmd[@]}"
         ;;
 
     unit-status)
@@ -599,11 +696,14 @@ case "$subcmd" in
         ;;
 
     stack-logs)
-        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-logs <stack> <lines>"
+        (( ${#args[@]} >= 3 && ${#args[@]} <= 6 )) || fail "usage: stack-logs <stack> <lines> [since=<dur>] [errors=1] [grep=<token>]"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         validate_uint "${args[2]}" 500
+        parse_log_filters "${args[@]:3}"
         cd "$stack_dir"
-        docker compose logs --tail "${args[2]}" --timestamps --no-color 2>&1
+        compose_cmd=(docker compose logs --tail "${args[2]}" --timestamps --no-color)
+        [[ -n "$LOG_SINCE" ]] && compose_cmd+=(--since "$LOG_SINCE")
+        run_filtered_logs "${compose_cmd[@]}"
         ;;
 
     unit-restart)
