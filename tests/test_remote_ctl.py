@@ -1522,3 +1522,96 @@ def test_stack_env_set_atomic_0600_and_validation(env, tmp_path) -> None:
     r_ro = _call_bootstrap(env, "stack-env-set app", stdin_bytes=payload.encode("utf-8"))[0]
     assert r_ro.returncode != 0
     assert "readonly" in r_ro.stderr
+
+
+def test_monorepo_stack_subdirectory_git_commands(env, tmp_path) -> None:
+    _setup_bootstrap_env(env, tmp_path)
+    (env["bin"] / "git").unlink()
+
+    # Build a bare/upstream monorepo with two stack subdirectories: gateway and homepage.
+    upstream = tmp_path / "monorepo-upstream"
+    upstream.mkdir()
+    g_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=upstream, env=g_env, check=True)
+    for sub in ("gateway", "homepage"):
+        (upstream / sub).mkdir()
+        (upstream / sub / "docker-compose.yml").write_text(
+            f"services:\n  {sub}:\n    image: nginx:1\n"
+        )
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "init monorepo"], cwd=upstream, env=g_env, check=True)
+
+    mono_dir = tmp_path / "stacks" / "homelab"
+    subprocess.run(["git", "clone", str(upstream), str(mono_dir)], check=True)
+    gw_dir = mono_dir / "gateway"
+    hp_dir = mono_dir / "homepage"
+    (env["conf"] / "stacks.conf").write_text(f"gateway={gw_dir}\nhomepage={hp_dir}\n")
+
+    # stack-updates should detect the enclosing monorepo root and report synced.
+    r_sync_status, _ = _call_bootstrap(env, "stack-updates offline gateway homepage")
+    assert r_sync_status.returncode == 0, r_sync_status.stderr
+    rows = [line.split("\t") for line in r_sync_status.stdout.strip().splitlines()[1:]]
+    assert [r[0] for r in rows] == ["gateway", "homepage"]
+    assert all(r[2] == "synced" for r in rows), rows
+
+    # stack-plan should show git branch status and run docker compose in the subdirectory.
+    r_plan, _ = _call_bootstrap(env, "stack-plan gateway")
+    assert r_plan.returncode == 0, r_plan.stderr
+    assert "## main...origin/main" in r_plan.stdout
+    assert "compose config: OK" in r_plan.stdout
+
+    # Advance upstream monorepo and verify stack-updates reports behind, then stack-sync updates it.
+    (upstream / "gateway" / "docker-compose.yml").write_text(
+        "services:\n  gateway:\n    image: nginx:2\n"
+    )
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v2 gateway"], cwd=upstream, env=g_env, check=True)
+
+    r_behind, _ = _call_bootstrap(env, "stack-updates offline gateway")
+    assert r_behind.returncode == 0, r_behind.stderr
+    assert "\tbehind(" in r_behind.stdout
+
+    bundle_v2 = tmp_path / "mono-v2.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle_v2), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+    env["log"].write_text("")
+    r_sync, log_sync = _call_bootstrap(
+        env, "stack-sync gateway main build", stdin_bytes=bundle_v2.read_bytes()
+    )
+    assert r_sync.returncode == 0, r_sync.stderr
+    assert "image: nginx:2" in (gw_dir / "docker-compose.yml").read_text()
+    assert [line for line in log_sync.splitlines() if line.startswith("docker compose")] == [
+        "docker compose config --quiet",
+        "docker compose up -d --build",
+        "docker compose ps",
+    ]
+
+    # Dirty file anywhere in the monorepo blocks stack-sync and surfaces as dirty in stack-updates.
+    (hp_dir / "untracked.txt").write_text("dirty\n")
+    r_dirty_up, _ = _call_bootstrap(env, "stack-updates offline gateway")
+    assert r_dirty_up.returncode == 0
+    assert "\tdirty\t" in r_dirty_up.stdout
+
+    r_dirty_sync, _ = _call_bootstrap(
+        env, "stack-sync gateway main build", stdin_bytes=bundle_v2.read_bytes()
+    )
+    assert r_dirty_sync.returncode != 0 and "uncommitted local changes" in r_dirty_sync.stderr
+    (hp_dir / "untracked.txt").unlink()
+
+    # stack-apply deploy should also work from a monorepo subdirectory.
+    (upstream / "gateway" / "docker-compose.yml").write_text(
+        "services:\n  gateway:\n    image: nginx:3\n"
+    )
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v3 gateway"], cwd=upstream, env=g_env, check=True)
+    r_deploy, _ = _call_bootstrap(env, "stack-apply gateway deploy")
+    assert r_deploy.returncode == 0, r_deploy.stderr
+    assert "image: nginx:3" in (gw_dir / "docker-compose.yml").read_text()
