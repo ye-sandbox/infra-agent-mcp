@@ -28,15 +28,19 @@ templates = {
 
 vms = {
   app-01 = {
-    vmid         = 301
-    hostname     = "app-01"
-    template_key = "ubuntu-2404"
-    cores        = 2
-    memory_mb    = 4096
-    disk_gb      = 40
-    ip_cidr      = "192.0.2.31/24"
-    gateway      = "192.0.2.1"
-    nameservers  = ["1.1.1.1", "9.9.9.9"]
-    tags         = ["docker", "operational"]
+    vmid              = 301
+    hostname          = "app-01"
+    template_key      = "ubuntu-2404"
+    profile           = "docker"
+    cores             = 2
+    memory_mb         = 4096
+    disk_gb           = 40
+    swap_mb           = 2048
+    ip_cidr           = "192.0.2.31/24"
+    gateway           = "192.0.2.1"
+    nameservers       = ["1.1.1.1", "9.9.9.9"]
+    ufw_enabled       = true
+    allowed_tcp_ports = [80, 443]
+    tags              = ["docker", "operational"]
   }
 }

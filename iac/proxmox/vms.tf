@@ -12,6 +12,11 @@ resource "proxmox_virtual_environment_file" "cloud_init" {
       admin_user            = var.admin_user
       admin_ssh_public_keys = var.admin_ssh_public_keys
       stack_root_path       = var.stack_root_path
+      profile               = each.value.profile
+      ufw_enabled           = each.value.ufw_enabled
+      allowed_tcp_ports     = each.value.allowed_tcp_ports
+      swap_mb               = each.value.swap_mb
+      extra_packages        = each.value.extra_packages
     })
   }
 }
@@ -25,7 +30,7 @@ resource "proxmox_virtual_environment_vm" "docker_host" {
   on_boot     = each.value.on_boot
   started     = each.value.started
   description = each.value.description
-  tags        = distinct(concat(["tofu"], each.value.tags))
+  tags        = distinct(concat(["tofu", "profile-${each.value.profile}"], each.value.tags))
 
   clone {
     vm_id = (

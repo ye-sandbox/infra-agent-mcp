@@ -139,6 +139,7 @@ Triggered exclusively by human instruction to tag a release:
 
 ### Skills
 Read `.agent/skills/<name>/SKILL.md` when a task matches the skill domain:
+- `vm-provision` ([`.agent/skills/vm-provision/SKILL.md`](.agent/skills/vm-provision/SKILL.md)): PVE preflight via MCP (`pve_status`, `pve_template_list`), workload sizing and profile selection (`docker`/`db`/`base`) in `iac/proxmox/`, approval-gated `tofu plan`/`apply`, and post-boot `install-remote.sh` + `vm-onboarding` handoff.
 - `vm-onboarding` ([`.agent/skills/vm-onboarding/SKILL.md`](.agent/skills/vm-onboarding/SKILL.md)): Strictly read-only SSH triage of new VMs/LXC containers, scrubbed local profile authoring (`profiles/<vm>.md`), Proxmox notes sync (`pve_notes_set`), and optional `infra-agent-ctl` bootstrap.
 - `vm-safe-ops` ([`.agent/skills/vm-safe-ops/SKILL.md`](.agent/skills/vm-safe-ops/SKILL.md)): Snapshot-gated SSH maintenance (OS patching, CVE remediation, upgrades) using `pve_snapshot_action`, prompt-injection hygiene, smoke tests, rollback on failure, and profile sync.
 - `project-deploy` ([`.agent/skills/project-deploy/SKILL.md`](.agent/skills/project-deploy/SKILL.md)): Preflight, `stack_bootstrap` (`git`/`compose`), `stack_plan` / `stack_apply` (`deploy`, `up-build`, `pull-up`), verification (`stack_logs`, `service_triage`), and rollback/cleanup rules for deploying projects onto managed VMs.

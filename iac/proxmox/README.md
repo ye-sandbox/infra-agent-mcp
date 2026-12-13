@@ -37,11 +37,11 @@ tofu apply main.tfplan
 
 ## Post-Provision Onboarding (`infra-agent-mcp`)
 
-Cloud-init installs Docker + Compose v2, starts `qemu-guest-agent`, creates `${stack_root_path}` (default `/opt/stacks`), and prepares the `ai-agent` user directory. Complete onboarding from the repository root:
+Cloud-init applies the selected `profile` (`docker` installs Docker + Compose v2 and creates `${stack_root_path}`; `db` and `base` skip Docker), starts `qemu-guest-agent`, optionally configures swap (`swap_mb`) and `ufw` (`ufw_enabled`, `22/tcp` + `allowed_tcp_ports`), and prepares the `ai-agent` user directory. Complete onboarding from the repository root:
 
 ```bash
 # Install remote/infra-agent-ctl, sudoers, and ForceCommand authorized_keys on the new VM:
 deploy/install-remote.sh ops@<vm-ip> --roots roots.conf --setup-user ~/path/to/mcp-agent.pub
 ```
 
-Then add the host to `hosts.yaml` (and its VMID to the Proxmox node's `allowed_vmids` + `/etc/infra-agent-ctl/vmids.conf` if needed) and run the [`vm-onboarding`](../../.agent/skills/vm-onboarding/SKILL.md) workflow to generate `profiles/<vm>.md` and sync Proxmox notes via `pve_notes_set`.
+Then add the host to `hosts.yaml` (and its VMID to the Proxmox node's `allowed_vmids` + `/etc/infra-agent-ctl/vmids.conf` if needed) and follow the [`vm-provision`](../../.agent/skills/vm-provision/SKILL.md) / [`vm-onboarding`](../../.agent/skills/vm-onboarding/SKILL.md) workflows to generate `profiles/<vm>.md` and sync Proxmox notes via `pve_notes_set`.

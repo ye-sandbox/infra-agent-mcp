@@ -101,6 +101,11 @@ variable "vms" {
     nameservers  = optional(list(string), ["1.1.1.1", "9.9.9.9"])
     vlan_id      = optional(number)
     tags         = optional(list(string), ["docker"])
+    profile      = optional(string, "docker")
+    ufw_enabled  = optional(bool, true)
+    allowed_tcp_ports = optional(list(number), [])
+    swap_mb      = optional(number, 0)
+    extra_packages = optional(list(string), [])
     on_boot      = optional(bool, true)
     started      = optional(bool, true)
     description  = optional(string, "Managed by OpenTofu (iac/proxmox)")
@@ -119,6 +124,29 @@ variable "vms" {
       for v in values(var.vms) : (v.template_key != null) != (v.clone_vmid != null)
     ])
     error_message = "Each VM must specify exactly one of template_key or clone_vmid."
+  }
+
+  validation {
+    condition = alltrue([
+      for v in values(var.vms) : contains(["docker", "db", "base"], v.profile)
+    ])
+    error_message = "VM profile must be one of: docker, db, base."
+  }
+
+  validation {
+    condition = alltrue([
+      for v in values(var.vms) : alltrue([
+        for p in v.allowed_tcp_ports : p >= 1 && p <= 65535
+      ])
+    ])
+    error_message = "allowed_tcp_ports entries must be valid TCP port numbers (1..65535)."
+  }
+
+  validation {
+    condition = alltrue([
+      for v in values(var.vms) : v.swap_mb >= 0
+    ])
+    error_message = "swap_mb must be >= 0."
   }
 }
 
