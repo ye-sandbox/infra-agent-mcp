@@ -20,3 +20,5 @@ profiles/*.md
 *.tfplan
 *.tfvars
 !*.tfvars.example
+.agent/scratch/
+.worktrees/
