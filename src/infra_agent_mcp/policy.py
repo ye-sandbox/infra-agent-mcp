@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -46,6 +47,7 @@ _VMID_MAX = 999_999_999
 # matches Proxmox CONFIGID_RE (starts with letter, 2..40 chars of [a-zA-Z0-9_-], no leading '-').
 _SNAPSHOT_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
 _SNAPSHOT_AGENT_PREFIX = "agent-"
+_DEFAULT_SNAPSHOT_MAX_AGE_HOURS = 2.0
 
 # INVARIANT: byte cap must stay identical to PVE_NOTES_MAX_BYTES in remote/infra-agent-ctl.
 _PVE_NOTES_MAX_BYTES = 16_384
@@ -149,6 +151,9 @@ class HostConfig:
     stack_repos: dict[str, str] = field(default_factory=dict)
     maintenance_windows: tuple[str, ...] = field(default_factory=tuple)
     timezone: str = _DEFAULT_TIMEZONE
+    pve_host: str = ""
+    pve_vmid: int | None = None
+    snapshot_max_age_hours: float = _DEFAULT_SNAPSHOT_MAX_AGE_HOURS
     # Informational metadata only: never consulted by any policy check.
     role: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
@@ -217,6 +222,46 @@ def _parse_vmids(host: str, raw: object) -> tuple[int, ...]:
     if raw is not None and not isinstance(raw, list):
         raise PolicyError(f"Host '{host}': allowed_vmids must be a list of integers.")
     return tuple(vmids)
+
+
+def _parse_pve_host(host: str, raw: object) -> str:
+    """Parse optional pve_host reference, failing closed on non-string or invalid identifiers."""
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        raise PolicyError(f"Host '{host}': pve_host must be a host alias string.")
+    pve_host = raw.strip()
+    if not pve_host:
+        return ""
+    validate_identifier(pve_host, "pve_host")
+    return pve_host
+
+
+def _parse_pve_vmid(host: str, raw: object) -> int | None:
+    """Parse optional pve_vmid, failing closed on anything outside Proxmox VMID bounds."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not _VMID_MIN <= raw <= _VMID_MAX:
+        raise PolicyError(
+            f"Host '{host}': invalid pve_vmid '{raw}' (integer {_VMID_MIN}..{_VMID_MAX} only)."
+        )
+    return raw
+
+
+def _parse_snapshot_max_age_hours(host: str, raw: object) -> float:
+    """Parse snapshot_max_age_hours (positive finite number, default 2.0)."""
+    if raw is None:
+        return _DEFAULT_SNAPSHOT_MAX_AGE_HOURS
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw <= 0
+    ):
+        raise PolicyError(
+            f"Host '{host}': snapshot_max_age_hours must be a positive number (got '{raw}')."
+        )
+    return float(raw)
 
 
 def _parse_timezone(host: str, raw: object) -> str:
@@ -396,6 +441,22 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
                 f"Host '{name}' is tier 'sensitive' (read-only): remove maintenance_windows "
                 "or change the tier to 'critical' or 'operational'."
             )
+        pve_host = _parse_pve_host(name, cfg.get("pve_host"))
+        pve_vmid = _parse_pve_vmid(name, cfg.get("pve_vmid"))
+        if tier == "sensitive" and (
+            pve_host or pve_vmid is not None or cfg.get("snapshot_max_age_hours") is not None
+        ):
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove pve_host/pve_vmid/"
+                "snapshot_max_age_hours or change the tier to 'critical' or 'operational'."
+            )
+        if bool(pve_host) != (pve_vmid is not None):
+            raise PolicyError(
+                f"Host '{name}': pve_host and pve_vmid must both be configured together."
+            )
+        snapshot_max_age_hours = _parse_snapshot_max_age_hours(
+            name, cfg.get("snapshot_max_age_hours")
+        )
         allowed_stacks = tuple(cfg.get("allowed_stacks") or ())
         allowed_repo_prefixes = tuple(cfg.get("allowed_repo_prefixes") or ())
         stack_repos = _parse_stack_repos(
@@ -415,9 +476,17 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
             stack_repos=stack_repos,
             maintenance_windows=maintenance_windows,
             timezone=timezone,
+            pve_host=pve_host,
+            pve_vmid=pve_vmid,
+            snapshot_max_age_hours=snapshot_max_age_hours,
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )
+    for host_cfg in hosts.values():
+        if host_cfg.pve_host and host_cfg.pve_host not in hosts:
+            raise PolicyError(
+                f"Host '{host_cfg.name}': pve_host '{host_cfg.pve_host}' is not defined in hosts."
+            )
     return _merge_generated_hosts(hosts, generated_hosts_path(config_path))
 
 

@@ -124,6 +124,9 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
 | `maintenance_windows` | Optional list of 24h `HH:MM-HH:MM` windows (supports midnight wrap); outside these windows, mutations require `confirm=True` (rejected at load on `sensitive` hosts) | `[]` |
 | `timezone` | IANA timezone used to evaluate `maintenance_windows` | `America/Sao_Paulo` |
+| `pve_host` | Optional Proxmox host alias (paired with `pve_vmid`); enforces a recent `agent-*` snapshot before `stack_sync` and `stack_apply` (`deploy`, `up-build`, `pull-up`) (rejected at load on `sensitive` hosts) | `""` |
+| `pve_vmid` | Optional Proxmox VMID (`100..999999999`, paired with `pve_host`) checked via `pve-snapshot-list` | `null` |
+| `snapshot_max_age_hours` | Maximum age (in hours) of the latest `agent-*` snapshot required before `stack_sync`, `stack_apply` (`deploy`/`up-build`/`pull-up`), and `pve_guest_action` (`stop`/`reboot`) | `2` |
 
 ### Tier Policy Matrix
 

@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 _SECTION_RE = re.compile(r"^===\s*(.+?)\s*===$")
 _RUNNING_COUNT_RE = re.compile(r"^running:\s*(\d+)\s+containers\b")
 _SYSTEMCTL_FOOTER_RE = re.compile(r"^\d+\s+loaded units listed\.?$")
 _SYSTEMCTL_HEADER_RE = re.compile(r"^UNIT\s+LOAD\s+ACTIVE\s+SUB\b")
 _SYSTEMCTL_LEGEND_RE = re.compile(r"^(?:LOAD|ACTIVE|SUB)\s*=|^To show all\b")
+_PVE_SNAP_TREE_PREFIX_RE = re.compile(r"^[ \t|`+\\]*->\s*")
+_PVE_SNAPTIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?)(?:\s+(.*))?$"
+)
 
 
 @dataclass(frozen=True)
@@ -139,3 +145,67 @@ def parse_listening_sockets(raw: str) -> tuple[str, ...]:
             continue
         sockets.append(line)
     return tuple(sockets)
+
+
+@dataclass(frozen=True)
+class PveSnapshot:
+    """Snapshot entry parsed from Proxmox `qm/pct listsnapshot` output."""
+
+    name: str
+    snaptime: datetime | None = None
+    description: str = ""
+
+
+def parse_pve_snapshots(raw: str) -> list[PveSnapshot]:
+    """Parse Proxmox `qm/pct listsnapshot` output into PveSnapshot entries."""
+    snapshots: list[PveSnapshot] = []
+    for line in raw.splitlines():
+        cleaned = _PVE_SNAP_TREE_PREFIX_RE.sub("", line).strip()
+        if not cleaned:
+            continue
+        parts = cleaned.split(None, 1)
+        name = parts[0]
+        if len(parts) == 1:
+            snapshots.append(PveSnapshot(name=name))
+            continue
+        rest = parts[1].strip()
+        match = _PVE_SNAPTIME_RE.match(rest)
+        if match:
+            try:
+                snaptime = datetime.fromisoformat(match.group(1))
+            except ValueError:
+                snaptime = None
+            desc = (match.group(2) or "").strip()
+            snapshots.append(PveSnapshot(name=name, snaptime=snaptime, description=desc))
+        elif rest.startswith("no-more-keys"):
+            desc = rest[len("no-more-keys") :].strip()
+            snapshots.append(PveSnapshot(name=name, snaptime=None, description=desc))
+        else:
+            snapshots.append(PveSnapshot(name=name, snaptime=None, description=rest))
+    return snapshots
+
+
+def latest_recent_agent_snapshot(
+    snapshots: list[PveSnapshot],
+    max_age_hours: float,
+    tz_name: str = "America/Sao_Paulo",
+    now: datetime | None = None,
+) -> PveSnapshot | None:
+    """Return the newest `agent-*` snapshot within `max_age_hours`, or None."""
+    tz = ZoneInfo(tz_name)
+    ref_now = now if now is not None else datetime.now(tz)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=tz)
+    max_age_s = max_age_hours * 3600.0
+    best: PveSnapshot | None = None
+    best_dt: datetime | None = None
+    for snap in snapshots:
+        if not snap.name.startswith("agent-") or snap.snaptime is None:
+            continue
+        snap_dt = snap.snaptime if snap.snaptime.tzinfo is not None else snap.snaptime.replace(tzinfo=tz)
+        age_s = (ref_now - snap_dt).total_seconds()
+        # Allow up to 5 minutes of forward clock skew between workstation and PVE host.
+        if -300.0 <= age_s <= max_age_s and (best_dt is None or snap_dt > best_dt):
+            best = snap
+            best_dt = snap_dt
+    return best

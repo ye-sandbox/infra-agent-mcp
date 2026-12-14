@@ -972,3 +972,133 @@ def test_logs_with_filters_and_validation(ssh) -> None:
         run(server.service_logs("worker", "web", since="0h"))
     with pytest.raises(PolicyError, match="grep"):
         run(server.stack_logs("worker", "app", grep="--help"))
+
+
+def test_snapshot_prerequisite_for_stack_apply_and_sync(ssh, monkeypatch, tmp_path) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    cfg = tmp_path / "hosts-snap.yaml"
+    cfg.write_text(
+        """
+hosts:
+  pve-node:
+    ssh_host: pve-ssh
+    tier: operational
+    allowed_vmids: [101]
+  worker:
+    ssh_host: worker-ssh
+    tier: operational
+    pve_host: pve-node
+    pve_vmid: 101
+    snapshot_max_age_hours: 2
+    allowed_stacks: [app]
+    allowed_repo_prefixes:
+      - https://github.com/org/
+    stack_repos:
+      app: https://github.com/org/app.git
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        return b"bundle"
+
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    now = datetime.now(tz)
+    stale_ts = (now - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    fresh_ts = (now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+
+    snap_state = {
+        "output": (
+            f"`-> manual-snap    {fresh_ts}    manual\n"
+            f" `-> agent-old     {stale_ts}    stale\n"
+            " `-> current       no-more-keys    You are here!\n"
+        ).encode()
+    }
+
+    async def fake_exec(*cmd, **kwargs):
+        ssh["calls"].append(list(cmd))
+        ssh["stdin_modes"].append(kwargs.get("stdin"))
+        target = cmd[-2]
+        remote_cmd = cmd[-1]
+        if target == "pve-ssh" and remote_cmd == "pve-snapshot-list 101":
+            return FakeProc(snap_state["output"])
+        return FakeProc(b"ok\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    # Non-gated action succeeds without querying PVE snapshots.
+    run(server.stack_apply("worker", "app", "up"))
+    assert all(c[-1] != "pve-snapshot-list 101" for c in ssh["calls"])
+
+    # Gated actions fail closed when only stale/non-agent snapshots exist.
+    for action in ("deploy", "up-build", "pull-up"):
+        with pytest.raises(PolicyError, match="recent 'agent-\\*' snapshot"):
+            run(server.stack_apply("worker", "app", action))
+    with pytest.raises(PolicyError, match="recent 'agent-\\*' snapshot"):
+        run(server.stack_sync("worker", "app"))
+
+    # Fresh agent-* snapshot unblocks all gated actions.
+    snap_state["output"] = (
+        f"`-> agent-pre-deploy    {fresh_ts}    ready\n"
+        " `-> current            no-more-keys    You are here!\n"
+    ).encode()
+    ssh["calls"].clear()
+    run(server.stack_apply("worker", "app", "deploy"))
+    assert ssh["calls"][0][-2:] == ["pve-ssh", "pve-snapshot-list 101"]
+    assert ssh["calls"][1][-2:] == ["worker-ssh", "stack-apply app deploy"]
+
+    run(server.stack_apply("worker", "app", "up-build"))
+    run(server.stack_apply("worker", "app", "pull-up"))
+    run(server.stack_sync("worker", "app"))
+
+
+def test_snapshot_prerequisite_for_pve_guest_action(ssh, monkeypatch, tmp_path) -> None:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    cfg = tmp_path / "hosts-pve-snap.yaml"
+    cfg.write_text(
+        """
+hosts:
+  pve-node:
+    ssh_host: pve-ssh
+    tier: operational
+    allowed_vmids: [101]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    fresh_ts = (datetime.now(tz) - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+    snap_state = {"output": b" `-> current    no-more-keys    You are here!\n"}
+
+    async def fake_exec(*cmd, **kwargs):
+        ssh["calls"].append(list(cmd))
+        ssh["stdin_modes"].append(kwargs.get("stdin"))
+        if cmd[-1] == "pve-snapshot-list 101":
+            return FakeProc(snap_state["output"])
+        return FakeProc(b"ok\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    # start does not require a snapshot
+    run(server.pve_guest_action("pve-node", 101, "start"))
+
+    # stop / reboot fail closed without a recent agent-* snapshot
+    for action in ("stop", "reboot"):
+        with pytest.raises(PolicyError, match="recent 'agent-\\*' snapshot"):
+            run(server.pve_guest_action("pve-node", 101, action, confirm=True))
+
+    snap_state["output"] = f"`-> agent-pre-stop    {fresh_ts}    ok\n".encode()
+    run(server.pve_guest_action("pve-node", 101, "stop", confirm=True))
+    assert ssh["calls"][-2][-1] == "pve-snapshot-list 101"
+    assert ssh["calls"][-1][-1] == "pve-guest 101 stop"
+
+    run(server.pve_guest_action("pve-node", 101, "reboot", confirm=True))
+    assert ssh["calls"][-1][-1] == "pve-guest 101 reboot"

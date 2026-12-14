@@ -27,6 +27,8 @@ from infra_agent_mcp.audit import (
 )
 from infra_agent_mcp.parsers import (
     TriageSummary,
+    latest_recent_agent_snapshot,
+    parse_pve_snapshots,
     parse_stack_updates_tsv,
     parse_triage_output,
 )
@@ -141,6 +143,8 @@ _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
 _SSH_TIMEOUT_S = 60
 _SSH_BUILD_TIMEOUT_S = 180
 _BUILD_STACK_ACTIONS = ("build", "up-build", "deploy")
+_SNAPSHOT_STACK_ACTIONS = ("deploy", "up-build", "pull-up")
+_SNAPSHOT_PVE_GUEST_ACTIONS = ("stop", "reboot")
 _REGISTRY_AUTH_ERROR_RE = re.compile(
     r"unauthorized|authentication required|denied|pull access denied",
     re.IGNORECASE,
@@ -293,6 +297,41 @@ def _get_host(host_name: str) -> HostConfig:
             f"Unknown host '{host_name}'. Configured: {', '.join(sorted(hosts))}"
         )
     return hosts[host_name]
+
+
+async def _require_recent_agent_snapshot(
+    pve_cfg: HostConfig,
+    vmid: int,
+    max_age_hours: float,
+    action_label: str,
+) -> None:
+    """Fail closed with PolicyError unless an `agent-*` snapshot exists within max_age_hours."""
+    raw = await _run_remote(pve_cfg, f"pve-snapshot-list {vmid}")
+    snapshots = parse_pve_snapshots(raw)
+    recent = latest_recent_agent_snapshot(
+        snapshots,
+        max_age_hours=max_age_hours,
+        tz_name=pve_cfg.timezone,
+    )
+    if recent is None:
+        raise PolicyError(
+            f"{action_label} requires a recent 'agent-*' snapshot on PVE host '{pve_cfg.name}' "
+            f"VMID {vmid} (within {max_age_hours:g}h). Create one first via "
+            f"pve_snapshot_action(host='{pve_cfg.name}', vmid={vmid}, action='create', "
+            "name='agent-pre-mutate')."
+        )
+
+
+def _resolve_guest_snapshot_max_age(
+    pve_host_name: str,
+    vmid: int,
+    default_hours: float,
+) -> float:
+    """Use a matching guest host's snapshot_max_age_hours if configured, else PVE host default."""
+    for h in load_hosts(_DEFAULT_CONFIG).values():
+        if h.pve_host == pve_host_name and h.pve_vmid == vmid:
+            return h.snapshot_max_age_hours
+    return default_hours
 
 
 def _resolve_target_hosts(hosts_arg: list[str] | None) -> list[HostConfig]:
@@ -845,6 +884,14 @@ async def stack_apply(
     """
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
+    if action in _SNAPSHOT_STACK_ACTIONS and cfg.pve_host and cfg.pve_vmid is not None:
+        pve_cfg = _get_host(cfg.pve_host)
+        await _require_recent_agent_snapshot(
+            pve_cfg,
+            cfg.pve_vmid,
+            cfg.snapshot_max_age_hours,
+            f"stack_apply '{stack}' ({action})",
+        )
     timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
     auth_payload = (
         await _resolve_workstation_registry_auth()
@@ -950,6 +997,14 @@ async def stack_sync(
     effective_repo = check_stack_sync(
         cfg, stack, repo_url=repo_url, confirm=confirm, branch=branch
     )
+    if cfg.pve_host and cfg.pve_vmid is not None:
+        pve_cfg = _get_host(cfg.pve_host)
+        await _require_recent_agent_snapshot(
+            pve_cfg,
+            cfg.pve_vmid,
+            cfg.snapshot_max_age_hours,
+            f"stack_sync '{stack}'",
+        )
     bundle_bytes = await _create_local_git_bundle(effective_repo, branch=branch)
     mode = "build" if build else "pull-only"
     return await _run_remote(
@@ -1024,6 +1079,16 @@ async def pve_guest_action(
     """Start, stop or reboot an allowlisted Proxmox guest (allowed_vmids); stop/reboot need confirm=True."""
     cfg = _get_host(host)
     check_pve_guest_action(cfg, vmid, action, confirm)
+    if action in _SNAPSHOT_PVE_GUEST_ACTIONS:
+        max_age_hours = _resolve_guest_snapshot_max_age(
+            cfg.name, vmid, cfg.snapshot_max_age_hours
+        )
+        await _require_recent_agent_snapshot(
+            cfg,
+            vmid,
+            max_age_hours,
+            f"pve_guest_action '{action}' on VMID {vmid}",
+        )
     return await _run_remote(cfg, f"pve-guest {vmid} {action}")
 
 

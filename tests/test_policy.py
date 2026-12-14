@@ -873,3 +873,80 @@ def test_is_in_maintenance_window_and_enforcement(monkeypatch) -> None:
 
     monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: True)
     check_stack_apply(host, "app", "up", confirm=False)
+
+
+def test_load_hosts_snapshot_fields_and_validation(tmp_path) -> None:
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        """
+hosts:
+  pve-node:
+    ssh_host: pve-node
+    tier: operational
+    allowed_vmids: [101]
+  worker:
+    ssh_host: worker
+    tier: operational
+    pve_host: pve-node
+    pve_vmid: 101
+    snapshot_max_age_hours: 4.5
+  worker-default:
+    ssh_host: worker-default
+    tier: operational
+    pve_host: pve-node
+    pve_vmid: 102
+""",
+        encoding="utf-8",
+    )
+    hosts = load_hosts(cfg)
+    assert hosts["worker"].pve_host == "pve-node"
+    assert hosts["worker"].pve_vmid == 101
+    assert hosts["worker"].snapshot_max_age_hours == 4.5
+    assert hosts["worker-default"].snapshot_max_age_hours == 2.0
+
+    for bad_yaml in [
+        "hosts:\n  w:\n    ssh_host: w\n    tier: operational\n    pve_host: w\n",
+        "hosts:\n  w:\n    ssh_host: w\n    tier: operational\n    pve_vmid: 101\n",
+        "hosts:\n  w:\n    ssh_host: w\n    tier: operational\n    pve_host: missing\n    pve_vmid: 101\n",
+        "hosts:\n  pve:\n    ssh_host: pve\n    tier: operational\n"
+        "  w:\n    ssh_host: w\n    tier: operational\n    pve_host: pve\n    pve_vmid: 5\n",
+        "hosts:\n  w:\n    ssh_host: w\n    tier: operational\n    snapshot_max_age_hours: 0\n",
+        "hosts:\n  w:\n    ssh_host: w\n    tier: operational\n    snapshot_max_age_hours: true\n",
+        "hosts:\n  pve:\n    ssh_host: pve\n    tier: operational\n"
+        "  s:\n    ssh_host: s\n    tier: sensitive\n    pve_host: pve\n    pve_vmid: 101\n",
+        "hosts:\n  s:\n    ssh_host: s\n    tier: sensitive\n    snapshot_max_age_hours: 2\n",
+    ]:
+        cfg.write_text(bad_yaml, encoding="utf-8")
+        with pytest.raises(PolicyError):
+            load_hosts(cfg)
+
+
+def test_parse_pve_snapshots_and_recent_agent_snapshot() -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from infra_agent_mcp.parsers import latest_recent_agent_snapshot, parse_pve_snapshots
+
+    raw = (
+        "`-> manual-snap                2026-12-14 11:45:00       manual\n"
+        " `-> agent-20261214-stale      2026-12-14 08:00:00       old\n"
+        " |-> agent-20261214-fresh      2026-12-14 11:00:00       pre-deploy\n"
+        " `-> current                   no-more-keys              You are here!\n"
+    )
+    snaps = parse_pve_snapshots(raw)
+    assert [s.name for s in snaps] == [
+        "manual-snap",
+        "agent-20261214-stale",
+        "agent-20261214-fresh",
+        "current",
+    ]
+    assert snaps[3].snaptime is None
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=tz)
+    recent = latest_recent_agent_snapshot(snaps, max_age_hours=2.0, now=now)
+    assert recent is not None
+    assert recent.name == "agent-20261214-fresh"
+
+    assert latest_recent_agent_snapshot(snaps, max_age_hours=0.5, now=now) is None
+    assert latest_recent_agent_snapshot([snaps[0], snaps[3]], max_age_hours=24.0, now=now) is None

@@ -14,6 +14,9 @@ hosts:
     maintenance_windows:   # optional; outside these windows, mutations require confirm=True
       - "02:00-05:00"
     timezone: America/Sao_Paulo  # optional; defaults to America/Sao_Paulo
+    pve_host: pve-node           # optional; PVE host + VMID for snapshot-before-mutate checks
+    pve_vmid: 101                # required when pve_host is set
+    snapshot_max_age_hours: 2    # optional; max age of agent-* snapshot (default 2)
     allowed_stacks:
       - my-app
     allowed_stack_roots:
