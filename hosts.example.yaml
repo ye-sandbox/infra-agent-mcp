@@ -11,6 +11,9 @@ hosts:
     tier: operational
     role: app-server       # optional, informational only
     tags: [docker, lxc]    # optional, informational only
+    maintenance_windows:   # optional; outside these windows, mutations require confirm=True
+      - "02:00-05:00"
+    timezone: America/Sao_Paulo  # optional; defaults to America/Sao_Paulo
     allowed_stacks:
       - my-app
     allowed_stack_roots:

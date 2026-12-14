@@ -122,6 +122,8 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `tags` | Optional list of labels shown in `list_hosts` (informational, not used by policy) | `[]` |
 | `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action`, `pve_snapshot_action`, and `pve_notes_set`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
+| `maintenance_windows` | Optional list of 24h `HH:MM-HH:MM` windows (supports midnight wrap); outside these windows, mutations require `confirm=True` (rejected at load on `sensitive` hosts) | `[]` |
+| `timezone` | IANA timezone used to evaluate `maintenance_windows` | `America/Sao_Paulo` |
 
 ### Tier Policy Matrix
 

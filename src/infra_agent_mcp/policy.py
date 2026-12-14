@@ -6,8 +6,10 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass, field, replace
+from datetime import datetime, time
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
@@ -65,6 +67,9 @@ _DOCKER_AUTH_MAX_BYTES = 16_384
 _LOG_SINCE_RE = re.compile(r"^[0-9]{1,4}[smhd]$")
 _LOG_GREP_RE = re.compile(r"^[a-zA-Z0-9._:/-]+$")
 
+_DEFAULT_TIMEZONE = "America/Sao_Paulo"
+_MAINTENANCE_WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
 
 class PolicyError(ValueError):
     """Raised when an operation violates host policy or input validation."""
@@ -119,6 +124,12 @@ def _require_confirm(
             f"Operation mode 'supervised' requires confirm=True on tier '{host.tier}' "
             f"host '{host.name}'{review_hint}."
         )
+    if not is_in_maintenance_window(host):
+        windows = ", ".join(host.maintenance_windows)
+        raise PolicyError(
+            f"{action_label} on host '{host.name}' is outside maintenance_windows "
+            f"({windows} {host.timezone}): pass confirm=True{review_hint}."
+        )
 
 
 @dataclass(frozen=True)
@@ -136,6 +147,8 @@ class HostConfig:
     allowed_stack_roots: tuple[str, ...] = field(default_factory=tuple)
     allowed_repo_prefixes: tuple[str, ...] = field(default_factory=tuple)
     stack_repos: dict[str, str] = field(default_factory=dict)
+    maintenance_windows: tuple[str, ...] = field(default_factory=tuple)
+    timezone: str = _DEFAULT_TIMEZONE
     # Informational metadata only: never consulted by any policy check.
     role: str = ""
     tags: tuple[str, ...] = field(default_factory=tuple)
@@ -204,6 +217,74 @@ def _parse_vmids(host: str, raw: object) -> tuple[int, ...]:
     if raw is not None and not isinstance(raw, list):
         raise PolicyError(f"Host '{host}': allowed_vmids must be a list of integers.")
     return tuple(vmids)
+
+
+def _parse_timezone(host: str, raw: object) -> str:
+    """Validate an IANA timezone name, defaulting to America/Sao_Paulo."""
+    if raw is None or raw == "":
+        return _DEFAULT_TIMEZONE
+    if not isinstance(raw, str):
+        raise PolicyError(f"Host '{host}': timezone must be a string.")
+    tz_name = raw.strip()
+    if not tz_name:
+        return _DEFAULT_TIMEZONE
+    try:
+        ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError as exc:
+        raise PolicyError(f"Host '{host}': invalid timezone '{tz_name}'.") from exc
+    return tz_name
+
+
+def _parse_maintenance_windows(host: str, raw: object) -> tuple[str, ...]:
+    """Parse HH:MM-HH:MM maintenance windows, failing closed on malformed entries."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise PolicyError(
+            f"Host '{host}': maintenance_windows must be a list of 'HH:MM-HH:MM' strings."
+        )
+    windows: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise PolicyError(
+                f"Host '{host}': invalid maintenance_windows entry '{item}' (expected 'HH:MM-HH:MM')."
+            )
+        w = item.strip()
+        m = _MAINTENANCE_WINDOW_RE.match(w)
+        if not m:
+            raise PolicyError(
+                f"Host '{host}': invalid maintenance window '{w}' (expected 'HH:MM-HH:MM' 24h)."
+            )
+        start = time(int(m.group(1)), int(m.group(2)))
+        end = time(int(m.group(3)), int(m.group(4)))
+        if start == end:
+            raise PolicyError(
+                f"Host '{host}': maintenance window '{w}' has identical start and end times."
+            )
+        windows.append(w)
+    return tuple(windows)
+
+
+def is_in_maintenance_window(host: HostConfig, now: datetime | None = None) -> bool:
+    """Return True if host has no maintenance_windows or current time falls in one [start, end)."""
+    if not host.maintenance_windows:
+        return True
+    tz = ZoneInfo(host.timezone)
+    local_now = (now or datetime.now(tz)).astimezone(tz)
+    current = local_now.time().replace(tzinfo=None)
+    for w in host.maintenance_windows:
+        m = _MAINTENANCE_WINDOW_RE.match(w)
+        if not m:
+            continue
+        start = time(int(m.group(1)), int(m.group(2)))
+        end = time(int(m.group(3)), int(m.group(4)))
+        # INVARIANT: half-open [start, end) prevents mutations at exact end boundary (e.g. 05:00).
+        if start < end:
+            if start <= current < end:
+                return True
+        elif current >= start or current < end:
+            return True
+    return False
 
 
 _SATELLITE_ALLOWED_KEYS = frozenset({"allowed_stacks", "stack_repos"})
@@ -307,6 +388,14 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
                 f"Host '{name}' is tier 'sensitive' (read-only): remove stack_repos "
                 "or change the tier to 'critical' or 'operational'."
             )
+        maintenance_windows = _parse_maintenance_windows(name, cfg.get("maintenance_windows"))
+        timezone = _parse_timezone(name, cfg.get("timezone"))
+        # INVARIANT: sensitive hosts are read-only; maintenance_windows would be dead config.
+        if tier == "sensitive" and maintenance_windows:
+            raise PolicyError(
+                f"Host '{name}' is tier 'sensitive' (read-only): remove maintenance_windows "
+                "or change the tier to 'critical' or 'operational'."
+            )
         allowed_stacks = tuple(cfg.get("allowed_stacks") or ())
         allowed_repo_prefixes = tuple(cfg.get("allowed_repo_prefixes") or ())
         stack_repos = _parse_stack_repos(
@@ -324,6 +413,8 @@ def load_hosts(config_path: Path) -> dict[str, HostConfig]:
             allowed_stack_roots=tuple(cfg.get("allowed_stack_roots") or ()),
             allowed_repo_prefixes=allowed_repo_prefixes,
             stack_repos=stack_repos,
+            maintenance_windows=maintenance_windows,
+            timezone=timezone,
             role=str(cfg.get("role") or ""),
             tags=tuple(str(t) for t in cfg.get("tags") or ()),
         )

@@ -802,3 +802,74 @@ def test_validate_since_and_log_grep() -> None:
     for bad in ("-e", "--help", "a b", "foo;id", "a*b", "x" * 65):
         with pytest.raises(PolicyError):
             validate_log_grep(bad)
+
+
+def test_maintenance_windows_parsing_and_defaults(tmp_path) -> None:
+    f = tmp_path / "h.yaml"
+    f.write_text(
+        "hosts:\n  worker:\n    ssh_host: worker\n    tier: operational\n"
+        "    maintenance_windows: ['02:00-05:00', '23:00-01:30']\n"
+    )
+    h = load_hosts(f)["worker"]
+    assert h.maintenance_windows == ("02:00-05:00", "23:00-01:30")
+    assert h.timezone == "America/Sao_Paulo"
+
+    # Invalid timezone fails closed
+    f.write_text(
+        "hosts:\n  worker:\n    ssh_host: worker\n    tier: operational\n"
+        "    timezone: Mars/Olympus\n"
+    )
+    with pytest.raises(PolicyError, match="invalid timezone"):
+        load_hosts(f)
+
+    # Invalid window formats fail closed
+    for bad_win in ("2:00-05:00", "25:00-01:00", "02:00-02:00", "02:00"):
+        f.write_text(
+            "hosts:\n  worker:\n    ssh_host: worker\n    tier: operational\n"
+            f"    maintenance_windows: ['{bad_win}']\n"
+        )
+        with pytest.raises(PolicyError):
+            load_hosts(f)
+
+    # Sensitive host rejects maintenance_windows
+    f.write_text(
+        "hosts:\n  vault:\n    ssh_host: vault\n    tier: sensitive\n"
+        "    maintenance_windows: ['02:00-05:00']\n"
+    )
+    with pytest.raises(PolicyError, match="sensitive"):
+        load_hosts(f)
+
+
+def test_is_in_maintenance_window_and_enforcement(monkeypatch) -> None:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from infra_agent_mcp.policy import is_in_maintenance_window
+
+    sp = ZoneInfo("America/Sao_Paulo")
+    host = HostConfig(
+        name="worker",
+        ssh_host="worker",
+        tier="operational",
+        allowed_stacks=("app",),
+        maintenance_windows=("02:00-05:00", "23:00-01:00"),
+        timezone="America/Sao_Paulo",
+    )
+
+    assert is_in_maintenance_window(host, datetime(2026, 12, 14, 2, 0, tzinfo=sp)) is True
+    assert is_in_maintenance_window(host, datetime(2026, 12, 14, 4, 59, tzinfo=sp)) is True
+    # Half-open end boundary is outside
+    assert is_in_maintenance_window(host, datetime(2026, 12, 14, 5, 0, tzinfo=sp)) is False
+    # Midnight wrap
+    assert is_in_maintenance_window(host, datetime(2026, 12, 14, 23, 30, tzinfo=sp)) is True
+    assert is_in_maintenance_window(host, datetime(2026, 12, 15, 0, 45, tzinfo=sp)) is True
+    assert is_in_maintenance_window(host, datetime(2026, 12, 15, 1, 0, tzinfo=sp)) is False
+
+    # Outside window requires confirm=True; inside window does not
+    monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: False)
+    with pytest.raises(PolicyError, match="maintenance_windows"):
+        check_stack_apply(host, "app", "up", confirm=False)
+    check_stack_apply(host, "app", "up", confirm=True)
+
+    monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: True)
+    check_stack_apply(host, "app", "up", confirm=False)
