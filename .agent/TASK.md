@@ -7,11 +7,7 @@
 
 ## Active Task
 
-- **[24.3] Simple Read-Only MCP Resources and Prompts**
-  - [ ] Add `@mcp.resource(...)` endpoints (`infra://hosts`, `infra://profiles/{host}`, `infra://audit/summary`) in `src/infra_agent_mcp/server.py`
-  - [ ] Add `@mcp.prompt(...)` workflows (`triage_fleet`, `safe_stack_deploy`) in `src/infra_agent_mcp/server.py`
-  - [ ] Add unit tests in `tests/test_server.py` covering resources (including traversal rejection, missing profile, secret redaction) and prompts
-  - [ ] Update `README.md`, `README.pt-br.md`, and `.agent/NOTES.md`, then run all DoD checks and commit atomically
+*(none — roadmap complete; awaiting next task or release)*
 
 ---
 
@@ -19,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [24.3] | Add read-only MCP resources and reusable prompts | `39b013d` | 2026-12-16 |
 | [24.2] | Extract redaction and SSH transport modules preserving compatibility | `ad0b669` | 2026-12-16 |
 | [24.1] | Add GitHub Actions CI and cross-boundary contract parity tests | `9641052` | 2026-12-16 |
 | [23.2] | Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` | `4aff9f7` | 2026-12-15 |
