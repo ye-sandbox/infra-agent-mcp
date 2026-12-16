@@ -8,6 +8,7 @@ from infra_agent_mcp.policy import (
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
+    check_pve_snapshot_gc,
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
@@ -294,6 +295,34 @@ def test_pve_snapshot_action_policy() -> None:
         check_pve_snapshot_action(mk("operational"), 101, "rollback", "-bad", confirm=True)
     with pytest.raises(PolicyError, match="Unsupported"):
         check_pve_snapshot_action(mk("operational"), 101, "prune", "agent-pre", confirm=True)
+
+
+def test_pve_snapshot_gc_policy() -> None:
+    def mk(tier):
+        return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
+
+    with pytest.raises(PolicyError, match="confirm=True") as exc_info:
+        check_pve_snapshot_gc(mk("operational"), 101, 3, confirm=False)
+    payload = _extract_change_request(exc_info.value)
+    assert payload["tool"] == "pve_snapshot_gc"
+    assert payload["reason"] == "always_confirm"
+    assert payload["review_tool"] == "pve_snapshot_list"
+
+    check_pve_snapshot_gc(mk("operational"), 101, 3, confirm=True)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_snapshot_gc(mk("critical"), 101, 3, confirm=False)
+    check_pve_snapshot_gc(mk("critical"), 101, 3, confirm=True)
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_pve_snapshot_gc(mk("sensitive"), 101, 3, confirm=True)
+
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        check_pve_snapshot_gc(mk("operational"), 999, 3, confirm=True)
+    for bad_vmid in (5, True):
+        with pytest.raises(PolicyError, match="Invalid vmid"):
+            check_pve_snapshot_gc(mk("operational"), bad_vmid, 3, confirm=True)
+    for bad_keep in (0, 51, -1, True, "3"):
+        with pytest.raises(PolicyError, match="Invalid keep count"):
+            check_pve_snapshot_gc(mk("operational"), 101, bad_keep, confirm=True)  # type: ignore[arg-type]
 
 
 def test_redact_preserves_trailing_newline() -> None:

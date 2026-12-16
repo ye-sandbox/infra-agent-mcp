@@ -461,6 +461,53 @@ case "$subcmd" in
         "$guest_tool" listsnapshot "$vmid" || true
         ;;
 
+    pve-snapshot-gc)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: pve-snapshot-gc <vmid> <keep>"
+        require_writable
+        vmid="${args[1]}"
+        keep="${args[2]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        # INVARIANT: bounds must stay identical to _SNAPSHOT_GC_KEEP_MIN/_SNAPSHOT_GC_KEEP_MAX in policy.py.
+        if [[ ! "$keep" =~ ^[0-9]+$ ]] || (( ${#keep} > 2 )) || (( 10#$keep < 1 || 10#$keep > 50 )); then
+            fail "invalid keep count (1..50): $keep"
+        fi
+        keep=$((10#$keep))
+        require_vmid_allowed "$vmid"
+        guest_tool=$(detect_pve_guest "$vmid")
+        snap_list=$("$guest_tool" listsnapshot "$vmid")
+        # INVARIANT: only delete timestamped 'agent-*' snapshots, sorted newest-first;
+        # human/manual snapshots and unparseable/current entries are never touched.
+        mapfile -t agent_snaps < <(
+            printf '%s\n' "$snap_list" | awk '
+                {
+                    sub(/^[[:space:]`|>-]+/, "")
+                    if ($1 ~ /^agent-[a-zA-Z0-9_-]{1,34}$/ && $2 ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/ && $3 ~ /^[0-9]{2}:[0-9]{2}:[0-9]{2}$/) {
+                        print $2 "T" $3 "\t" $1
+                    }
+                }
+            ' | LC_ALL=C sort -r
+        )
+        total=${#agent_snaps[@]}
+        if (( total <= keep )); then
+            echo "nothing to delete (found $total agent-* snapshot(s), keep=$keep)"
+            exit 0
+        fi
+        deleted=0
+        for (( i = keep; i < total; i++ )); do
+            entry="${agent_snaps[$i]}"
+            ts="${entry%%$'\t'*}"
+            snap="${entry#*$'\t'}"
+            validate_snapshot_name "$snap"
+            [[ "$snap" == agent-* ]] || fail "refusing to delete non-agent snapshot: $snap"
+            "$guest_tool" delsnapshot "$vmid" "$snap"
+            echo "deleted $snap ($ts)"
+            deleted=$((deleted + 1))
+        done
+        echo "kept $keep agent-* snapshot(s), deleted $deleted"
+        "$guest_tool" listsnapshot "$vmid" || true
+        ;;
+
     pve-notes-get)
         [[ ${#args[@]} -eq 2 ]] || fail "usage: pve-notes-get <vmid>"
         vmid="${args[1]}"

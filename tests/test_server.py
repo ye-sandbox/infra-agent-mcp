@@ -243,7 +243,7 @@ def test_annotations_and_instructions() -> None:
         assert tools[name].annotations.readOnlyHint is True
     for name in (
         "stack_apply", "stack_bootstrap", "stack_sync", "unit_restart", "pve_guest_action",
-        "pve_snapshot_action", "pve_notes_set", "docker_prune", "self_update",
+        "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "docker_prune", "self_update",
     ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
@@ -353,6 +353,19 @@ def test_pve_snapshot_action_policy_and_command(ssh) -> None:
         run(server.pve_snapshot_action("worker", 102, "create", "agent-pre", confirm=True))
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.pve_snapshot_action("vault", 101, "create", "agent-pre", confirm=True))
+
+
+def test_pve_snapshot_gc_policy_and_command(ssh) -> None:
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.pve_snapshot_gc("worker", 101, keep=2))
+    run(server.pve_snapshot_gc("worker", 101, keep=2, confirm=True))
+    assert ssh["calls"][-1][-1] == "pve-snapshot-gc 101 2"
+    with pytest.raises(PolicyError, match="Invalid keep count"):
+        run(server.pve_snapshot_gc("worker", 101, keep=0, confirm=True))
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        run(server.pve_snapshot_gc("worker", 102, keep=2, confirm=True))
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.pve_snapshot_gc("vault", 101, keep=2, confirm=True))
 
 
 def test_pve_notes_get_decodes_and_redacts(ssh) -> None:

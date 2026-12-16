@@ -42,6 +42,7 @@ from infra_agent_mcp.policy import (
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
+    check_pve_snapshot_gc,
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
@@ -1108,6 +1109,22 @@ async def pve_snapshot_action(
     cfg = _get_host(host)
     check_pve_snapshot_action(cfg, vmid, action, name, confirm)
     return await _run_remote(cfg, f"pve-snapshot {vmid} {action} {name}")
+
+
+@_audited_tool(annotations=_WRITE)
+async def pve_snapshot_gc(
+    host: str,
+    vmid: int,
+    keep: int = 3,
+    confirm: bool = False,
+) -> str:
+    """Prune older 'agent-*' snapshots on an allowlisted Proxmox guest, keeping the newest N.
+
+    Human/manual snapshots are never touched; always requires confirm=True after pve_snapshot_list.
+    """
+    cfg = _get_host(host)
+    check_pve_snapshot_gc(cfg, vmid, keep, confirm)
+    return await _run_remote(cfg, f"pve-snapshot-gc {vmid} {keep}")
 
 
 @_audited_tool(annotations=_WRITE)

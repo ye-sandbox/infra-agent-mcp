@@ -186,6 +186,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
+| `pve_snapshot_gc` | Destructive | `host`, `vmid`, `keep=3`, `confirm=False` | `pve-snapshot-gc` (prunes older `agent-*` snapshots keeping newest `1..50`; always requires `confirm=True`) |
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 | `self_update` | Destructive | `host`, `confirm=False` | `self-update` (downloads `remote/infra-agent-ctl` from pinned GitHub raw URL, validates `bash -n`, atomically replaces; requires `confirm=True`) |

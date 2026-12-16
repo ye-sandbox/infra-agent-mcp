@@ -55,6 +55,9 @@ _VMID_MAX = 999_999_999
 _SNAPSHOT_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
 _SNAPSHOT_AGENT_PREFIX = "agent-"
 _DEFAULT_SNAPSHOT_MAX_AGE_HOURS = 2.0
+# INVARIANT: bounds must stay identical to pve-snapshot-gc in remote/infra-agent-ctl.
+_SNAPSHOT_GC_KEEP_MIN = 1
+_SNAPSHOT_GC_KEEP_MAX = 50
 
 # INVARIANT: byte cap must stay identical to PVE_NOTES_MAX_BYTES in remote/infra-agent-ctl.
 _PVE_NOTES_MAX_BYTES = 16_384
@@ -881,6 +884,44 @@ def check_pve_snapshot_action(
         target=f"{vmid}:{name}",
         action=action,
         always_confirm=(action != "create"),
+        review_tool="pve_snapshot_list",
+        review_hint=" after reviewing pve_snapshot_list",
+    )
+
+
+def check_pve_snapshot_gc(
+    host: HostConfig,
+    vmid: int,
+    keep: int,
+    confirm: bool,
+) -> None:
+    """Enforce per-tier policy and retention bounds for Proxmox agent-* snapshot GC."""
+    validate_vmid(vmid)
+    if (
+        isinstance(keep, bool)
+        or not isinstance(keep, int)
+        or not _SNAPSHOT_GC_KEEP_MIN <= keep <= _SNAPSHOT_GC_KEEP_MAX
+    ):
+        raise PolicyError(
+            f"Invalid keep count: '{keep}' "
+            f"(integers {_SNAPSHOT_GC_KEEP_MIN}..{_SNAPSHOT_GC_KEEP_MAX} only)."
+        )
+    mode = _check_writable(host, "snapshot retention GC")
+    if vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+        raise PolicyError(
+            f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
+        )
+    # INVARIANT: GC deletes older agent-* recovery points, so require confirm=True on every tier.
+    _require_confirm(
+        host,
+        mode,
+        f"Snapshot GC (keep={keep})",
+        confirm,
+        tool="pve_snapshot_gc",
+        target=str(vmid),
+        action=f"gc-keep-{keep}",
+        always_confirm=True,
         review_tool="pve_snapshot_list",
         review_hint=" after reviewing pve_snapshot_list",
     )

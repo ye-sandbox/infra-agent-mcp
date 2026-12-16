@@ -589,6 +589,8 @@ elif [[ "$1" == config ]]; then
     printf '%s\n' "scsi0: local-lvm:vm-101-disk-0"
 elif [[ "$1" == set && -n "${FAKE_SET_ARG_FILE:-}" ]]; then
     printf '%s' "$3" > "$FAKE_SET_ARG_FILE"
+elif [[ "$1" == listsnapshot && -n "${FAKE_PVE_SNAPS:-}" ]]; then
+    printf '%b\n' "$FAKE_PVE_SNAPS"
 fi
 """
 
@@ -740,6 +742,73 @@ def test_pve_snapshot_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> Non
     (pve_env["conf"] / "mode").unlink()
     (pve_env["conf"] / "vmids.conf").unlink()
     r, _ = call_pve(pve_env, "pve-snapshot 101 create agent-pre", qm="101")
+    assert r.returncode != 0 and "vmids config not found" in r.stderr
+
+
+def test_pve_snapshot_gc_vm_and_lxc(pve_env) -> None:
+    snaps = "\n".join([
+        "`-> manual-base                2026-12-01 09:00:00       human",
+        " `-> agent-20261203-mid        2026-12-03 10:00:00       mid",
+        "  |-> agent-20261201-oldest    2026-12-01 10:00:00       oldest",
+        "  |-> agent-20261204-newest    2026-12-04 12:00:00       newest",
+        "  |-> agent-20261202-old       2026-12-02 10:00:00       old",
+        "  |-> agent-notime             no-more-keys              unparseable",
+        "  `-> manual-recent            2026-12-05 09:00:00       keep-human",
+        "   `-> current                 no-more-keys              You are here!",
+    ])
+    r, log = call_pve(
+        pve_env,
+        "pve-snapshot-gc 101 2",
+        extra_env={"FAKE_PVE_SNAPS": snaps},
+        qm="101",
+    )
+    assert r.returncode == 0
+    assert "kept 2 agent-* snapshot(s), deleted 2" in r.stdout
+    assert "qm delsnapshot 101 agent-20261202-old" in log
+    assert "qm delsnapshot 101 agent-20261201-oldest" in log
+    assert "agent-20261204-newest" not in log.replace("listsnapshot", "")
+    assert "delsnapshot 101 agent-20261203-mid" not in log
+    assert "delsnapshot 101 manual-base" not in log
+    assert "delsnapshot 101 manual-recent" not in log
+    assert "delsnapshot 101 agent-notime" not in log
+    assert "delsnapshot 101 current" not in log
+
+    r_ct, log_ct = call_pve(
+        pve_env,
+        "pve-snapshot-gc 102 3",
+        extra_env={"FAKE_PVE_SNAPS": "`-> agent-20261204-one 2026-12-04 12:00:00 one"},
+        pct="102",
+    )
+    assert r_ct.returncode == 0
+    assert "nothing to delete (found 1 agent-* snapshot(s), keep=3)" in r_ct.stdout
+    assert "pct delsnapshot" not in log_ct
+
+
+@pytest.mark.parametrize(
+    ("command", "message"),
+    [
+        ("pve-snapshot-gc 999 2", "not in allowlist"),
+        ("pve-snapshot-gc 5 2", "invalid vmid"),
+        ("pve-snapshot-gc 101 0", "invalid keep count"),
+        ("pve-snapshot-gc 101 51", "invalid keep count"),
+        ("pve-snapshot-gc 101 -1", "invalid keep count"),
+        ("pve-snapshot-gc 101 abc", "invalid keep count"),
+        ("pve-snapshot-gc 101", "usage"),
+    ],
+)
+def test_pve_snapshot_gc_denials(pve_env, command, message) -> None:
+    r, log = call_pve(pve_env, command, qm="101")
+    assert r.returncode != 0 and message in r.stderr
+    assert "delsnapshot" not in log
+
+
+def test_pve_snapshot_gc_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call_pve(pve_env, "pve-snapshot-gc 101 2", qm="101")
+    assert r.returncode != 0 and "readonly" in r.stderr
+    (pve_env["conf"] / "mode").unlink()
+    (pve_env["conf"] / "vmids.conf").unlink()
+    r, _ = call_pve(pve_env, "pve-snapshot-gc 101 2", qm="101")
     assert r.returncode != 0 and "vmids config not found" in r.stderr
 
 
