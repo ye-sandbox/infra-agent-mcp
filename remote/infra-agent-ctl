@@ -190,6 +190,37 @@ validate_log_grep() {
     fi
 }
 
+# INVARIANT: must stay identical to validate_vacuum_time() in policy.py;
+# enforces bounded retention (>= 1h, <= 1y) so callers cannot wipe all journal logs.
+validate_vacuum_time() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[1-9][0-9]{0,3}[hdw]$ ]]; then
+        fail "invalid vacuum time: $val (expected <num><h|d|w>)"
+    fi
+    local num="${val%?}"
+    local unit="${val: -1}"
+    case "$unit" in
+        h) (( 10#$num >= 1 && 10#$num <= 8760 )) || fail "invalid vacuum time: $val (hours must be 1..8760)" ;;
+        d) (( 10#$num >= 1 && 10#$num <= 365 ))  || fail "invalid vacuum time: $val (days must be 1..365)" ;;
+        w) (( 10#$num >= 1 && 10#$num <= 52 ))   || fail "invalid vacuum time: $val (weeks must be 1..52)" ;;
+    esac
+}
+
+# INVARIANT: must stay identical to validate_vacuum_size() in policy.py;
+# enforces bounded retention (>= 10M, <= 100G) so callers cannot wipe all journal logs.
+validate_vacuum_size() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[1-9][0-9]{0,5}[MG]$ ]]; then
+        fail "invalid vacuum size: $val (expected <num><M|G>)"
+    fi
+    local num="${val%?}"
+    local unit="${val: -1}"
+    case "$unit" in
+        M) (( 10#$num >= 10 && 10#$num <= 102400 )) || fail "invalid vacuum size: $val (M must be 10..102400)" ;;
+        G) (( 10#$num >= 1 && 10#$num <= 100 ))     || fail "invalid vacuum size: $val (G must be 1..100)" ;;
+    esac
+}
+
 LOG_SINCE=""
 LOG_ERRORS=0
 LOG_GREP=""
@@ -850,6 +881,38 @@ case "$subcmd" in
         # only dangling images and unused build cache are removed.
         docker image prune -f
         docker builder prune -f
+        ;;
+
+    journal-vacuum)
+        [[ ${#args[@]} -ge 2 && ${#args[@]} -le 3 ]] || fail "usage: journal-vacuum [time=<duration>] [size=<size>]"
+        require_writable
+        command -v journalctl >/dev/null 2>&1 || fail "journalctl not available"
+        v_time=""
+        v_size=""
+        for tok in "${args[@]:1}"; do
+            case "$tok" in
+                time=*)
+                    [[ -z "$v_time" ]] || fail "duplicate time argument"
+                    v_time="${tok#time=}"
+                    validate_vacuum_time "$v_time"
+                    ;;
+                size=*)
+                    [[ -z "$v_size" ]] || fail "duplicate size argument"
+                    v_size="${tok#size=}"
+                    validate_vacuum_size "$v_size"
+                    ;;
+                *)
+                    fail "unsupported journal-vacuum option: $tok"
+                    ;;
+            esac
+        done
+        [[ -n "$v_time" || -n "$v_size" ]] || fail "journal-vacuum requires time= and/or size="
+        # INVARIANT: only bounded --vacuum-time and/or --vacuum-size flags are passed;
+        # no --flush, --rotate, or arbitrary journalctl flags are permitted.
+        j_cmd=(journalctl)
+        [[ -n "$v_time" ]] && j_cmd+=(--vacuum-time="$v_time")
+        [[ -n "$v_size" ]] && j_cmd+=(--vacuum-size="$v_size")
+        "${j_cmd[@]}" 2>&1
         ;;
 
     stack-apply)

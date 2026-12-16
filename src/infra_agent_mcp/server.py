@@ -39,6 +39,7 @@ from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
     check_docker_prune,
+    check_journal_vacuum,
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
@@ -1162,6 +1163,24 @@ async def docker_prune(host: str, confirm: bool = False) -> str:
     cfg = _get_host(host)
     check_docker_prune(cfg, confirm)
     return await _run_remote(cfg, "docker-prune")
+
+
+@_audited_tool(annotations=_WRITE)
+async def journal_vacuum(
+    host: str,
+    vacuum_time: str = "",
+    vacuum_size: str = "",
+    confirm: bool = False,
+) -> str:
+    """Vacuum systemd journal logs with bounded retention (vacuum_time e.g. '7d', vacuum_size e.g. '500M')."""
+    cfg = _get_host(host)
+    v_time, v_size = check_journal_vacuum(cfg, vacuum_time, vacuum_size, confirm)
+    args = ["journal-vacuum"]
+    if v_time:
+        args.append(f"time={v_time}")
+    if v_size:
+        args.append(f"size={v_size}")
+    return await _run_remote(cfg, " ".join(args))
 
 
 @_audited_tool(annotations=_WRITE)

@@ -79,6 +79,13 @@ _DOCKER_AUTH_MAX_BYTES = 16_384
 _LOG_SINCE_RE = re.compile(r"^[0-9]{1,4}[smhd]$")
 _LOG_GREP_RE = re.compile(r"^[a-zA-Z0-9._:/-]+$")
 
+# INVARIANT: must stay identical to validate_vacuum_time() and validate_vacuum_size()
+# in remote/infra-agent-ctl; bounded retention prevents wiping all journal logs.
+_VACUUM_TIME_RE = re.compile(r"^[1-9][0-9]{0,3}[hdw]$")
+_VACUUM_TIME_BOUNDS: dict[str, tuple[int, int]] = {"h": (1, 8760), "d": (1, 365), "w": (1, 52)}
+_VACUUM_SIZE_RE = re.compile(r"^[1-9][0-9]{0,5}[MG]$")
+_VACUUM_SIZE_BOUNDS: dict[str, tuple[int, int]] = {"M": (10, 102400), "G": (1, 100)}
+
 _DEFAULT_TIMEZONE = "America/Sao_Paulo"
 _MAINTENANCE_WINDOW_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
 
@@ -658,6 +665,40 @@ def validate_log_grep(grep: str) -> str:
     return grep
 
 
+def validate_vacuum_time(vacuum_time: str) -> str:
+    """Validate an optional bounded journald retention time (e.g. '1h', '7d', '2w')."""
+    if not vacuum_time:
+        return ""
+    if not _VACUUM_TIME_RE.match(vacuum_time):
+        raise PolicyError(
+            f"Invalid vacuum_time: '{vacuum_time}' (expected <num><h|d|w>, e.g. '24h', '7d', '2w')."
+        )
+    lo, hi = _VACUUM_TIME_BOUNDS[vacuum_time[-1]]
+    num = int(vacuum_time[:-1])
+    if not lo <= num <= hi:
+        raise PolicyError(
+            f"Invalid vacuum_time: '{vacuum_time}' ({vacuum_time[-1]} must be {lo}..{hi})."
+        )
+    return vacuum_time
+
+
+def validate_vacuum_size(vacuum_size: str) -> str:
+    """Validate an optional bounded journald retention size (e.g. '100M', '1G')."""
+    if not vacuum_size:
+        return ""
+    if not _VACUUM_SIZE_RE.match(vacuum_size):
+        raise PolicyError(
+            f"Invalid vacuum_size: '{vacuum_size}' (expected <num><M|G>, e.g. '100M', '1G')."
+        )
+    lo, hi = _VACUUM_SIZE_BOUNDS[vacuum_size[-1]]
+    num = int(vacuum_size[:-1])
+    if not lo <= num <= hi:
+        raise PolicyError(
+            f"Invalid vacuum_size: '{vacuum_size}' ({vacuum_size[-1]} must be {lo}..{hi})."
+        )
+    return vacuum_size
+
+
 _STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down")
 
 
@@ -842,6 +883,35 @@ def check_docker_prune(host: HostConfig, confirm: bool) -> None:
         review_tool="host_vitals",
         review_hint=" after reviewing host_vitals",
     )
+
+
+def check_journal_vacuum(
+    host: HostConfig,
+    vacuum_time: str,
+    vacuum_size: str,
+    confirm: bool,
+) -> tuple[str, str]:
+    """Enforce per-tier policy and bounded retention for journald log vacuuming."""
+    v_time = validate_vacuum_time(vacuum_time)
+    v_size = validate_vacuum_size(vacuum_size)
+    if not v_time and not v_size:
+        raise PolicyError(
+            "journal_vacuum requires at least one of vacuum_time (e.g. '7d') or vacuum_size (e.g. '500M')."
+        )
+    mode = _check_writable(host, "journal vacuum")
+    parts = ([f"time={v_time}"] if v_time else []) + ([f"size={v_size}"] if v_size else [])
+    _require_confirm(
+        host,
+        mode,
+        f"Journal vacuum ({', '.join(parts)})",
+        confirm,
+        tool="journal_vacuum",
+        target=host.name,
+        action="vacuum",
+        review_tool="host_vitals",
+        review_hint=" after reviewing host_vitals",
+    )
+    return v_time, v_size
 
 
 def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bool) -> None:

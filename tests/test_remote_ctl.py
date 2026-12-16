@@ -277,6 +277,38 @@ def test_docker_prune_scope_and_readonly(env) -> None:
     assert r.returncode != 0 and "readonly" in r.stderr
 
 
+def test_journal_vacuum_scope_validation_and_readonly(env) -> None:
+    r, log = call(env, "journal-vacuum time=7d")
+    assert r.returncode == 0
+    assert "journalctl --vacuum-time=7d" in log
+
+    r, log = call(env, "journal-vacuum size=500M")
+    assert r.returncode == 0
+    assert "journalctl --vacuum-size=500M" in log
+
+    r, log = call(env, "journal-vacuum time=14d size=1G")
+    assert r.returncode == 0
+    assert "journalctl --vacuum-time=14d --vacuum-size=1G" in log
+
+    for bad_cmd, err in (
+        ("journal-vacuum", "usage"),
+        ("journal-vacuum time=1s", "invalid vacuum time"),
+        ("journal-vacuum time=0d", "invalid vacuum time"),
+        ("journal-vacuum time=366d", "invalid vacuum time"),
+        ("journal-vacuum size=9M", "invalid vacuum size"),
+        ("journal-vacuum size=101G", "invalid vacuum size"),
+        ("journal-vacuum --flush", "unsupported journal-vacuum option"),
+        ("journal-vacuum time=7d time=14d", "duplicate time"),
+        ("journal-vacuum size=100M size=200M", "duplicate size"),
+    ):
+        r, _ = call(env, bad_cmd)
+        assert r.returncode != 0 and err in r.stderr, (bad_cmd, r.stderr)
+
+    (env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call(env, "journal-vacuum time=7d")
+    assert r.returncode != 0 and "readonly" in r.stderr
+
+
 def test_unit_restart(env) -> None:
     r, log = call(env, "unit-restart docker")
     assert r.returncode == 0 and "systemctl restart -- docker" in log

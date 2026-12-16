@@ -181,6 +181,25 @@ def test_stack_apply_pull_up_and_docker_prune(ssh) -> None:
         run(server.docker_prune("vault", confirm=True))
 
 
+def test_journal_vacuum_tool_and_tiers(ssh) -> None:
+    run(server.journal_vacuum("worker", vacuum_time="7d"))
+    assert ssh["calls"][-1][-1] == "journal-vacuum time=7d"
+    run(server.journal_vacuum("worker", vacuum_size="500M"))
+    assert ssh["calls"][-1][-1] == "journal-vacuum size=500M"
+    run(server.journal_vacuum("worker", vacuum_time="14d", vacuum_size="1G"))
+    assert ssh["calls"][-1][-1] == "journal-vacuum time=14d size=1G"
+    with pytest.raises(PolicyError, match="requires at least one"):
+        run(server.journal_vacuum("worker"))
+    with pytest.raises(PolicyError, match="Invalid vacuum_time"):
+        run(server.journal_vacuum("worker", vacuum_time="1s"))
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.journal_vacuum("core", vacuum_time="7d"))
+    run(server.journal_vacuum("core", vacuum_time="7d", confirm=True))
+    assert ssh["calls"][-1][-1] == "journal-vacuum time=7d"
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.journal_vacuum("vault", vacuum_time="7d", confirm=True))
+
+
 def test_stack_apply_new_actions_down_gate_and_timeouts(ssh, monkeypatch) -> None:
     timeouts: list[float | None] = []
     orig_wait_for = asyncio.wait_for
@@ -243,7 +262,8 @@ def test_annotations_and_instructions() -> None:
         assert tools[name].annotations.readOnlyHint is True
     for name in (
         "stack_apply", "stack_bootstrap", "stack_sync", "unit_restart", "pve_guest_action",
-        "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "docker_prune", "self_update",
+        "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "docker_prune",
+        "journal_vacuum", "self_update",
     ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False

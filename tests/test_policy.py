@@ -5,6 +5,7 @@ from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
     check_docker_prune,
+    check_journal_vacuum,
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
@@ -19,6 +20,8 @@ from infra_agent_mcp.policy import (
     redact_secrets,
     validate_identifier,
     validate_snapshot_name,
+    validate_vacuum_size,
+    validate_vacuum_time,
 )
 
 
@@ -269,6 +272,36 @@ def test_docker_prune_tiers() -> None:
     check_docker_prune(crit, confirm=True)
     with pytest.raises(PolicyError, match="sensitive"):
         check_docker_prune(HostConfig(name="v", ssh_host="v", tier="sensitive"), confirm=True)
+
+
+def test_journal_vacuum_validation_and_tiers() -> None:
+    for ok in ("1h", "24h", "8760h", "1d", "7d", "365d", "1w", "52w"):
+        assert validate_vacuum_time(ok) == ok
+    for bad in ("0h", "1s", "15m", "8761h", "366d", "53w", "-7d", "7d;rm", "1y"):
+        with pytest.raises(PolicyError, match="Invalid vacuum_time"):
+            validate_vacuum_time(bad)
+
+    for ok in ("10M", "500M", "102400M", "1G", "100G"):
+        assert validate_vacuum_size(ok) == ok
+    for bad in ("0M", "9M", "102401M", "0G", "101G", "100K", "1T", "-1G"):
+        with pytest.raises(PolicyError, match="Invalid vacuum_size"):
+            validate_vacuum_size(bad)
+
+    op = HostConfig(name="w", ssh_host="w", tier="operational")
+    assert check_journal_vacuum(op, "7d", "", confirm=False) == ("7d", "")
+    assert check_journal_vacuum(op, "", "500M", confirm=False) == ("", "500M")
+    assert check_journal_vacuum(op, "14d", "1G", confirm=False) == ("14d", "1G")
+    with pytest.raises(PolicyError, match="requires at least one"):
+        check_journal_vacuum(op, "", "", confirm=False)
+
+    crit = HostConfig(name="c", ssh_host="c", tier="critical")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_journal_vacuum(crit, "7d", "", confirm=False)
+    check_journal_vacuum(crit, "7d", "", confirm=True)
+
+    sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_journal_vacuum(sens, "7d", "", confirm=True)
 
 
 def test_validate_snapshot_name() -> None:

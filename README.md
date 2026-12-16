@@ -78,7 +78,7 @@ command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwa
 
 `--readonly` also writes `/etc/infra-agent-ctl/mode` (see step 3).
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `stack-sync`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `stack-sync`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `journal-vacuum`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -185,6 +185,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` timeout; clones repo, pipes local git bundle max 50 MiB, or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf` + `hosts.generated.yaml`, rolls back on failure) |
 | `stack_env_set` | Destructive | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (blind-pipes local `.env` over `stdin` max 64 KB, atomically writes `0600` `.env`, returns only `KEY=[SET]`) |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
+| `journal_vacuum` | Destructive | `host`, `vacuum_time=""`, `vacuum_size=""`, `confirm=False` | `journal-vacuum` (bounded `--vacuum-time` `1h..8760h`/`1d..365d`/`1w..52w` and/or `--vacuum-size` `10M..102400M`/`1G..100G`) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
 | `pve_snapshot_gc` | Destructive | `host`, `vmid`, `keep=3`, `confirm=False` | `pve-snapshot-gc` (prunes older `agent-*` snapshots keeping newest `1..50`; always requires `confirm=True`) |
