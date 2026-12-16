@@ -7,11 +7,7 @@
 
 ## Active Task
 
-### [23.2] Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py`
-- [ ] Add `os-updates` (read-only `apt-get -s` / `needrestart` summary) and `os-security-upgrade` (`require_writable`, unattended/security-only upgrade) in `remote/infra-agent-ctl`
-- [ ] Add `os_updates` and `os_security_upgrade` policy checks in `src/infra_agent_mcp/policy.py` and MCP tools in `src/infra_agent_mcp/server.py` (with snapshot gate)
-- [ ] Update `.agent/skills/vm-safe-ops/SKILL.md`, `README.md`, and `.agent/NOTES.md`
-- [ ] Add unit tests in `tests/test_policy.py`, `tests/test_remote_ctl.py`, and `tests/test_server.py` and run full validation suite
+*(none — roadmap complete; awaiting next task or release)*
 
 ---
 
@@ -19,6 +15,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [23.2] | Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` | `4aff9f7` | 2026-12-15 |
 | [23.1] | Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py` | `23dc86c` | 2026-12-15 |
 | [22.3] | Add transactional rollout smoke check (`verify=True` with auto-rollback) in `server.py` | `cbccdd1` | 2026-12-15 |
 | [22.2] | Add `stack_rollback` (`.infra-agent-prev` state capture & restore) in `remote/infra-agent-ctl` and `server.py` | `3b90772` | 2026-12-15 |
