@@ -781,6 +781,31 @@ def check_stack_sync(
     return effective_repo
 
 
+def check_stack_rollback(host: HostConfig, stack: str, confirm: bool = False) -> None:
+    """Enforce per-tier and stack allowlist policy before dispatching stack-rollback."""
+    validate_identifier(stack, "stack")
+    mode = _check_writable(host, "stack rollback")
+    if stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks) or "none configured"
+        raise PolicyError(
+            f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
+        )
+    # INVARIANT: stack-rollback runs `git reset --hard` to the previous commit and recreates
+    # containers, so it always requires confirm=True on every non-sensitive tier.
+    _require_confirm(
+        host,
+        mode,
+        f"Stack rollback '{stack}'",
+        confirm,
+        tool="stack_rollback",
+        target=stack,
+        action="rollback",
+        always_confirm=True,
+        review_tool="stack_plan",
+        review_hint=" after running stack_plan",
+    )
+
+
 def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
     """Enforce per-tier and global operation mode policy for systemd unit restarts."""
     validate_identifier(unit, "unit")

@@ -47,6 +47,7 @@ from infra_agent_mcp.policy import (
     check_stack_apply,
     check_stack_bootstrap,
     check_stack_env_set,
+    check_stack_rollback,
     check_stack_sync,
     check_unit_restart,
     get_operation_mode,
@@ -1015,6 +1016,19 @@ async def stack_sync(
         stdin_data=bundle_bytes,
         timeout_s=_SSH_BUILD_TIMEOUT_S,
     )
+
+
+@_audited_tool(annotations=_WRITE)
+async def stack_rollback(host: str, stack: str, confirm: bool = False) -> str:
+    """Roll back a stack to its previously captured .infra-agent-prev state.
+
+    Restores the recorded git HEAD (if in a clean git repo), re-tags previously
+    running container images if still present locally, and runs `docker compose up -d`.
+    Always requires confirm=True on non-sensitive hosts.
+    """
+    cfg = _get_host(host)
+    check_stack_rollback(cfg, stack, confirm)
+    return await _run_remote(cfg, f"stack-rollback {stack}", timeout_s=_SSH_BUILD_TIMEOUT_S)
 
 
 def _read_env_file(env_file: str) -> str:

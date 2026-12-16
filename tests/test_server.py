@@ -1149,3 +1149,15 @@ def test_server_confirm_gate_emits_change_request_and_audits_denied(
     assert events[-1]["tool"] == "stack_apply"
     assert events[-1]["host"] == "core"
     assert events[-1]["status"] == "denied"
+
+
+def test_stack_rollback_tool(ssh) -> None:
+    with pytest.raises(PolicyError, match="CHANGE_REQUEST: "):
+        asyncio.run(server.stack_rollback("worker", "app", confirm=False))
+
+    out = asyncio.run(server.stack_rollback("worker", "app", confirm=True))
+    assert out == "ok"
+    assert ssh["calls"][-1][-1] == "stack-rollback app"
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        asyncio.run(server.stack_rollback("vault", "app", confirm=True))

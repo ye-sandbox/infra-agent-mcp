@@ -12,6 +12,7 @@ from infra_agent_mcp.policy import (
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
+    check_stack_rollback,
     check_stack_sync,
     check_unit_restart,
     load_hosts,
@@ -235,6 +236,29 @@ def test_stack_apply_build_up_build_deploy_and_down_policy() -> None:
         check_stack_apply(op, "other", "deploy", confirm=True)
     with pytest.raises(PolicyError, match="Unsupported"):
         check_stack_apply(op, "app", "nuke", confirm=True)
+
+
+def test_stack_rollback_policy() -> None:
+    op = HostConfig(name="worker", ssh_host="w", tier="operational", allowed_stacks=("app",))
+    crit = HostConfig(name="core", ssh_host="c", tier="critical", allowed_stacks=("app",))
+    sens = HostConfig(name="vault", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_rollback(op, "app", confirm=False)
+    check_stack_rollback(op, "app", confirm=True)
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_rollback(crit, "app", confirm=False)
+    check_stack_rollback(crit, "app", confirm=True)
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_stack_rollback(sens, "app", confirm=True)
+
+    with pytest.raises(PolicyError, match="allowed_stacks"):
+        check_stack_rollback(op, "other", confirm=True)
+
+    with pytest.raises(PolicyError, match="Invalid stack"):
+        check_stack_rollback(op, "-bad", confirm=True)
 
 
 def test_docker_prune_tiers() -> None:

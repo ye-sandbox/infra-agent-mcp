@@ -88,6 +88,63 @@ resolve_git_root() {
     return 1
 }
 
+# Capture pre-mutation git HEAD and running container image tags into .infra-agent-prev (0600).
+# INVARIANT: when the stack lives in a git repository, .infra-agent-prev is added to
+# info/exclude so git status --porcelain in stack-sync / stack-updates stays clean.
+capture_stack_prev() {
+    local stack_dir="$1"
+    local action="$2"
+    local prev_file="${stack_dir}/.infra-agent-prev"
+    local tmp_prev
+    tmp_prev=$(mktemp "${stack_dir}/.infra-agent-prev.tmp.XXXXXX")
+    chmod 0600 "$tmp_prev"
+
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "unknown")
+
+    local git_root=""
+    local git_head=""
+    git_root=$(resolve_git_root "$stack_dir" || true)
+    if [[ -n "$git_root" ]]; then
+        git_head=$(git_in_stack "$git_root" rev-parse HEAD 2>/dev/null || true)
+        local exclude_file
+        exclude_file=$(git_in_stack "$git_root" rev-parse --git-path info/exclude 2>/dev/null || true)
+        if [[ -n "$exclude_file" ]]; then
+            if [[ "$exclude_file" != /* ]]; then
+                exclude_file="${git_root}/${exclude_file}"
+            fi
+            if [[ -d "${exclude_file%/*}" ]]; then
+                if [[ ! -f "$exclude_file" ]] || ! grep -qxF ".infra-agent-prev" "$exclude_file" 2>/dev/null; then
+                    printf '.infra-agent-prev\n' >> "$exclude_file" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+
+    {
+        printf 'TIMESTAMP=%s\n' "$ts"
+        printf 'ACTION=%s\n' "$action"
+        printf 'GIT_HEAD=%s\n' "$git_head"
+    } > "$tmp_prev"
+
+    local cids=""
+    if command -v docker >/dev/null 2>&1; then
+        cids=$(docker ps -q --filter "label=com.docker.compose.project.working_dir=${stack_dir}" 2>/dev/null || true)
+        if [[ -n "$cids" ]]; then
+            local cid_arr=()
+            while IFS= read -r cid; do
+                [[ -n "$cid" ]] && cid_arr+=("$cid")
+            done <<< "$cids"
+            if [[ ${#cid_arr[@]} -gt 0 ]]; then
+                docker inspect --format '{{.Config.Image}}={{.Image}}' "${cid_arr[@]}" 2>/dev/null \
+                    | awk '!seen[$0]++ && $0 ~ /^[^=]+=.+$/ {print "IMAGE=" $0}' >> "$tmp_prev" || true
+            fi
+        fi
+    fi
+
+    mv -f "$tmp_prev" "$prev_file"
+}
+
 # Run git in a stack's git root directory without dubious-ownership failures.
 git_in_stack() {
     local dir="$1"
@@ -800,6 +857,10 @@ case "$subcmd" in
         [[ ${#args[@]} -eq 3 || ${#args[@]} -eq 4 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth]"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
+        case "$action" in
+            pull|up|restart|pull-up|build|up-build|deploy|down) ;;
+            *) fail "unsupported stack-apply action: $action" ;;
+        esac
         auth_flag="${args[3]:-}"
         if [[ -n "$auth_flag" ]]; then
             [[ "$auth_flag" == "with-auth" ]] || fail "unsupported stack-apply option: $auth_flag"
@@ -831,6 +892,7 @@ case "$subcmd" in
             chmod 0600 "$tmp_auth_file"
         fi
         cd "$stack_dir"
+        capture_stack_prev "$stack_dir" "$action"
         case "$action" in
             pull)
                 if [[ -n "$tmp_docker_cfg" ]]; then
@@ -924,6 +986,7 @@ case "$subcmd" in
         if [[ -n "$(git_in_stack "$git_root" status --porcelain)" ]]; then
             fail "stack '${stack}' has uncommitted local changes; clean or resolve before syncing"
         fi
+        capture_stack_prev "$stack_dir" "stack-sync-${mode}"
         git_in_stack "$git_root" fetch --no-tags "$tmp_bundle" "refs/heads/${branch}"
         git_in_stack "$git_root" merge --ff-only FETCH_HEAD
         if [[ "$mode" == "build" ]]; then
@@ -1140,6 +1203,58 @@ case "$subcmd" in
         install -m 0600 "$tmp_env" "$env_stage"
         mv -f "$env_stage" "${dir}/.env"
         printf '%s\n' "$keys_out"
+        ;;
+
+    stack-rollback)
+        require_writable
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-rollback <stack>"
+        stack="${args[1]}"
+        stack_dir=$(resolve_stack_dir "$stack")
+        prev_file="${stack_dir}/.infra-agent-prev"
+        [[ -s "$prev_file" ]] || fail "no rollback state (.infra-agent-prev) found for stack '${stack}'"
+
+        prev_git_head=""
+        prev_images=()
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            case "$line" in
+                GIT_HEAD=*)
+                    prev_git_head="${line#GIT_HEAD=}"
+                    ;;
+                IMAGE=*)
+                    prev_images+=("${line#IMAGE=}")
+                    ;;
+            esac
+        done < "$prev_file"
+
+        if [[ -n "$prev_git_head" ]]; then
+            [[ "$prev_git_head" =~ ^[0-9a-fA-F]{7,64}$ ]] || fail "invalid GIT_HEAD in ${prev_file}: ${prev_git_head}"
+            git_root=$(resolve_git_root "$stack_dir" || true)
+            [[ -n "$git_root" ]] || fail "recorded GIT_HEAD (${prev_git_head}) but stack '${stack}' is not a git repository"
+            if [[ -n "$(git_in_stack "$git_root" status --porcelain)" ]]; then
+                fail "stack '${stack}' has uncommitted local changes; clean or resolve before rolling back"
+            fi
+            git_in_stack "$git_root" reset --hard "$prev_git_head"
+        fi
+
+        if [[ ${#prev_images[@]} -gt 0 ]]; then
+            for entry in "${prev_images[@]}"; do
+                img_ref="${entry%%=*}"
+                img_id="${entry#*=}"
+                if [[ -z "$img_ref" || -z "$img_id" || "$img_ref" == "$entry" ]]; then
+                    continue
+                fi
+                if docker image inspect "$img_id" >/dev/null 2>&1; then
+                    docker tag "$img_id" "$img_ref"
+                else
+                    printf 'WARN: previous image %s (%s) not found locally; skipping re-tag\n' "$img_id" "$img_ref"
+                fi
+            done
+        fi
+
+        cd "$stack_dir"
+        docker compose config --quiet
+        docker compose up -d
+        docker compose ps
         ;;
 
     *)

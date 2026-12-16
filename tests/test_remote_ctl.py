@@ -371,7 +371,7 @@ def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
 def test_stack_apply_down_no_volumes_and_readonly(env) -> None:
     r, log = call(env, "stack-apply app down")
     assert r.returncode == 0
-    docker_lines = [line for line in log.splitlines() if line.startswith("docker ")]
+    docker_lines = [line for line in log.splitlines() if line.startswith("docker compose")]
     assert docker_lines == ["docker compose down"]
     assert "-v" not in log and "--volumes" not in log and "--rmi" not in log
 
@@ -1684,3 +1684,101 @@ def test_monorepo_stack_subdirectory_git_commands(env, tmp_path) -> None:
     r_deploy, _ = _call_bootstrap(env, "stack-apply gateway deploy")
     assert r_deploy.returncode == 0, r_deploy.stderr
     assert "image: nginx:3" in (gw_dir / "docker-compose.yml").read_text()
+
+
+def test_stack_prev_capture_and_rollback(env, tmp_path) -> None:
+    g_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@e.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@e.com",
+    }
+    stack_dir = tmp_path / "stacks" / "rollapp"
+    stack_dir.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=stack_dir, env=g_env, check=True)
+    (stack_dir / "docker-compose.yml").write_text("services:\n  web:\n    image: app:latest\n")
+    subprocess.run(["git", "add", "."], cwd=stack_dir, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=stack_dir, env=g_env, check=True)
+    v1_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=stack_dir, text=True).strip()
+
+    (env["conf"] / "stacks.conf").write_text(f"rollapp={stack_dir}\n")
+    (env["bin"] / "docker").write_text(
+        """#!/usr/bin/env bash
+echo "docker $*" >> "$FAKE_LOG"
+if [[ "$1" == "ps" && "$2" == "-q" ]]; then
+    echo "cid111"
+    exit 0
+fi
+if [[ "$1" == "inspect" ]]; then
+    echo "app:latest=sha256:old123"
+    exit 0
+fi
+if [[ "$1" == "image" && "$2" == "inspect" ]]; then
+    if [[ "$3" == "sha256:missing" ]]; then
+        exit 1
+    fi
+    exit 0
+fi
+exit 0
+"""
+    )
+    (env["bin"] / "docker").chmod(0o755)
+
+    # Missing .infra-agent-prev fails closed.
+    r_missing, _ = call(env, "stack-rollback rollapp")
+    assert r_missing.returncode != 0
+    assert "no rollback state" in r_missing.stderr
+
+    # stack-apply up-build captures .infra-agent-prev (0600) and keeps git status clean.
+    env["log"].write_text("")
+    r_up, _ = call(env, "stack-apply rollapp up-build")
+    assert r_up.returncode == 0, r_up.stderr
+    prev_file = stack_dir / ".infra-agent-prev"
+    assert prev_file.is_file()
+    assert (prev_file.stat().st_mode & 0o777) == 0o600
+    prev_text = prev_file.read_text()
+    assert "ACTION=up-build\n" in prev_text
+    assert f"GIT_HEAD={v1_sha}\n" in prev_text
+    assert "IMAGE=app:latest=sha256:old123\n" in prev_text
+    porcelain = subprocess.check_output(["git", "status", "--porcelain"], cwd=stack_dir, text=True)
+    assert porcelain.strip() == ""
+
+    # Advance git to v2, then roll back to v1.
+    (stack_dir / "docker-compose.yml").write_text("services:\n  web:\n    image: app:v2\n")
+    subprocess.run(["git", "add", "."], cwd=stack_dir, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=stack_dir, env=g_env, check=True)
+
+    # Dirty working tree blocks rollback.
+    (stack_dir / "dirty.txt").write_text("dirty\n")
+    r_dirty, _ = call(env, "stack-rollback rollapp")
+    assert r_dirty.returncode != 0
+    assert "uncommitted local changes" in r_dirty.stderr
+    (stack_dir / "dirty.txt").unlink()
+
+    env["log"].write_text("")
+    r_rb, _ = call(env, "stack-rollback rollapp")
+    assert r_rb.returncode == 0, r_rb.stderr
+    head_after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=stack_dir, text=True).strip()
+    assert head_after == v1_sha
+    assert "image: app:latest" in (stack_dir / "docker-compose.yml").read_text()
+    log_lines = env["log"].read_text().splitlines()
+    assert "docker tag sha256:old123 app:latest" in log_lines
+    compose_cmds = [line for line in log_lines if line.startswith("docker compose")]
+    assert compose_cmds == [
+        "docker compose config --quiet",
+        "docker compose up -d",
+        "docker compose ps",
+    ]
+
+    # Pruned image emits a warning without aborting compose up -d.
+    prev_file.write_text(f"TIMESTAMP=2026-12-15T00:00:00Z\nACTION=up-build\nGIT_HEAD={v1_sha}\nIMAGE=app:latest=sha256:missing\n")
+    r_warn, _ = call(env, "stack-rollback rollapp")
+    assert r_warn.returncode == 0, r_warn.stderr
+    assert "WARN: previous image sha256:missing (app:latest) not found locally" in r_warn.stdout
+
+    # readonly mode blocks stack-rollback.
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = call(env, "stack-rollback rollapp")
+    assert r_ro.returncode != 0
+    assert "readonly" in r_ro.stderr
