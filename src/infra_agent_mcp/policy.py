@@ -399,6 +399,9 @@ def is_in_maintenance_window(host: HostConfig, now: datetime | None = None) -> b
 
 
 _SATELLITE_ALLOWED_KEYS = frozenset({"allowed_stacks", "stack_repos"})
+_SATELLITE_NEW_HOST_KEYS = frozenset(
+    {"ssh_host", "tier", "pve_host", "pve_vmid", "role", "tags", "allowed_stacks", "stack_repos"}
+)
 
 
 def generated_hosts_path(config_path: Path) -> Path:
@@ -406,8 +409,76 @@ def generated_hosts_path(config_path: Path) -> Path:
     return config_path.with_name("hosts.generated.yaml")
 
 
+def _write_satellite_yaml(sat_path: Path, sat_data: dict[str, object]) -> None:
+    """Atomically write hosts.generated.yaml with restrictive permissions."""
+    rendered = yaml.safe_dump(sat_data, sort_keys=False)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=sat_path.parent,
+        prefix=".hosts.generated.",
+        suffix=".tmp",
+        delete=False,
+    ) as tmp:
+        tmp.write(rendered)
+        tmp_path = Path(tmp.name)
+    os.replace(tmp_path, sat_path)
+
+
+def _merge_new_generated_host(
+    name: str,
+    sat_cfg: dict[str, object],
+    hosts: dict[str, HostConfig],
+) -> HostConfig:
+    """Build a HostConfig for a newly registered satellite host in hosts.generated.yaml."""
+    validate_identifier(name, "host")
+    forbidden = set(sat_cfg) - _SATELLITE_NEW_HOST_KEYS
+    if forbidden:
+        bad = ", ".join(sorted(forbidden))
+        raise PolicyError(f"Satellite host '{name}': unsupported fields ({bad}).")
+    ssh_host = sat_cfg.get("ssh_host")
+    if (
+        not isinstance(ssh_host, str)
+        or not ssh_host.strip()
+        or ssh_host.startswith("-")
+        or any(c.isspace() for c in ssh_host)
+    ):
+        raise PolicyError(f"Satellite host '{name}': invalid ssh_host.")
+    tier = sat_cfg.get("tier", "operational")
+    if tier not in ("operational", "critical"):
+        raise PolicyError(f"Satellite host '{name}': tier must be 'operational' or 'critical'.")
+    pve_host = sat_cfg.get("pve_host") or ""
+    if pve_host:
+        if not isinstance(pve_host, str) or pve_host not in hosts:
+            raise PolicyError(f"Satellite host '{name}': pve_host '{pve_host}' is not defined in hosts.")
+    raw_vmid = sat_cfg.get("pve_vmid")
+    pve_vmid: int | None = None
+    if raw_vmid is not None:
+        if isinstance(raw_vmid, bool) or not isinstance(raw_vmid, int):
+            raise PolicyError(f"Satellite host '{name}': pve_vmid must be an integer.")
+        validate_vmid(raw_vmid)
+        pve_vmid = raw_vmid
+    role = str(sat_cfg.get("role") or "")
+    tags = tuple(str(t) for t in (sat_cfg.get("tags") or ()))
+    sat_stacks = tuple(str(s) for s in (sat_cfg.get("allowed_stacks") or ()))
+    for s in sat_stacks:
+        validate_identifier(s, "stack")
+    sat_repos = _parse_stack_repos(name, sat_cfg.get("stack_repos"), sat_stacks, ())
+    return HostConfig(
+        name=name,
+        ssh_host=ssh_host,
+        tier=tier,
+        allowed_stacks=sat_stacks,
+        stack_repos=sat_repos,
+        pve_host=str(pve_host),
+        pve_vmid=pve_vmid,
+        role=role,
+        tags=tags,
+    )
+
+
 def _merge_generated_hosts(hosts: dict[str, HostConfig], sat_path: Path) -> dict[str, HostConfig]:
-    """Perform an additive-only merge of allowed_stacks and stack_repos from hosts.generated.yaml."""
+    """Perform an additive-only merge of hosts.generated.yaml into loaded hosts."""
     if not sat_path.exists():
         return hosts
     sat_raw = yaml.safe_load(sat_path.read_text(encoding="utf-8")) or {}
@@ -418,12 +489,13 @@ def _merge_generated_hosts(hosts: dict[str, HostConfig], sat_path: Path) -> dict
         raise PolicyError(f"Satellite inventory '{sat_path}': 'hosts' must be a mapping.")
 
     for name, sat_cfg in sat_hosts.items():
-        if name not in hosts:
-            continue
         if sat_cfg is None:
             continue
         if not isinstance(sat_cfg, dict):
             raise PolicyError(f"Satellite host '{name}': entry must be a mapping.")
+        if name not in hosts:
+            hosts[name] = _merge_new_generated_host(name, sat_cfg, hosts)
+            continue
         forbidden_keys = set(sat_cfg) - _SATELLITE_ALLOWED_KEYS
         if forbidden_keys:
             bad = ", ".join(sorted(forbidden_keys))
@@ -605,19 +677,72 @@ def register_bootstrapped_stack(
     if not changed:
         return False
 
-    rendered = yaml.safe_dump(sat_data, sort_keys=False)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=sat_path.parent,
-        prefix=".hosts.generated.",
-        suffix=".tmp",
-        delete=False,
-    ) as tmp:
-        tmp.write(rendered)
-        tmp_name = tmp.name
-    os.replace(tmp_name, sat_path)
+    _write_satellite_yaml(sat_path, sat_data)
     return True
+
+
+def register_generated_host(
+    config_path: Path,
+    name: str,
+    ssh_host: str,
+    tier: Literal["operational", "critical"] = "operational",
+    pve_host: str = "",
+    pve_vmid: int | None = None,
+    role: str = "",
+) -> Path:
+    """Register or update a non-primary host in hosts.generated.yaml."""
+    if get_operation_mode() == "observer":
+        raise PolicyError("Operation mode 'observer' is read-only: host_register is disabled.")
+    validate_identifier(name, "host")
+    if (
+        not isinstance(ssh_host, str)
+        or not ssh_host.strip()
+        or ssh_host.startswith("-")
+        or any(c.isspace() for c in ssh_host)
+    ):
+        raise PolicyError(f"Invalid ssh_host: '{ssh_host}'.")
+    if tier not in ("operational", "critical"):
+        raise PolicyError(f"Invalid tier '{tier}' for generated host (use 'operational' or 'critical').")
+
+    raw_primary = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    primary_hosts = raw_primary.get("hosts", {}) if isinstance(raw_primary, dict) else {}
+    if isinstance(primary_hosts, dict) and name in primary_hosts:
+        raise PolicyError(f"Host '{name}' is already defined in primary inventory '{config_path}'.")
+
+    hosts = load_hosts(config_path)
+    if pve_host:
+        validate_identifier(pve_host, "pve_host")
+        if pve_host not in hosts:
+            raise PolicyError(f"pve_host '{pve_host}' is not defined in hosts.")
+    if pve_vmid is not None:
+        validate_vmid(pve_vmid)
+
+    sat_path = generated_hosts_path(config_path)
+    sat_data: dict[str, object] = {}
+    if sat_path.exists():
+        loaded = yaml.safe_load(sat_path.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            sat_data = loaded
+    sat_hosts = sat_data.setdefault("hosts", {})
+    if not isinstance(sat_hosts, dict):
+        sat_hosts = {}
+        sat_data["hosts"] = sat_hosts
+
+    entry: dict[str, object] = {"ssh_host": ssh_host, "tier": tier}
+    if pve_host:
+        entry["pve_host"] = pve_host
+    if pve_vmid is not None:
+        entry["pve_vmid"] = pve_vmid
+    if role:
+        entry["role"] = role
+    existing = sat_hosts.get(name)
+    if isinstance(existing, dict):
+        for k in ("allowed_stacks", "stack_repos"):
+            if k in existing:
+                entry[k] = existing[k]
+    sat_hosts[name] = entry
+    _write_satellite_yaml(sat_path, sat_data)
+    return sat_path
 
 
 def validate_identifier(value: str, label: str = "identifier") -> str:
@@ -1154,9 +1279,17 @@ def check_host_exec(
     command: str,
     timeout_s: int = 30,
     confirm: bool = False,
+    stack: str = "",
 ) -> int:
-    """Enforce tier/mode policy, payload bounds, and timeout bounds before host-exec."""
+    """Enforce tier/mode policy, payload bounds, timeout bounds, and optional stack before host-exec."""
     mode = _check_writable(host, "host_exec")
+    if stack:
+        validate_identifier(stack, "stack")
+        if host.allowed_stacks and stack not in host.allowed_stacks:
+            allowed = ", ".join(host.allowed_stacks)
+            raise PolicyError(
+                f"Stack '{stack}' not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
+            )
     if not isinstance(command, str) or not command.strip():
         raise PolicyError("command must be a non-empty string.")
     if "\x00" in command:

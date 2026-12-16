@@ -1182,3 +1182,45 @@ def test_check_host_exec_policy(monkeypatch) -> None:
     with pytest.raises(PolicyError, match="confirm=True"):
         check_host_exec(op, "uptime", confirm=False)
     assert check_host_exec(op, "uptime", confirm=True) == 30
+
+    restricted = HostConfig(
+        name="scoped", ssh_host="scoped", tier="operational", allowed_stacks=("app",)
+    )
+    assert check_host_exec(restricted, "pwd", confirm=True, stack="app") == 30
+    with pytest.raises(PolicyError, match="not in allowed_stacks"):
+        check_host_exec(restricted, "pwd", confirm=True, stack="other")
+    with pytest.raises(PolicyError, match="Invalid stack"):
+        check_host_exec(op, "pwd", confirm=True, stack="-bad")
+
+
+def test_register_generated_host_and_load(tmp_path, monkeypatch) -> None:
+    from infra_agent_mcp.policy import load_hosts, register_generated_host
+
+    hosts_yaml = tmp_path / "hosts.yaml"
+    hosts_yaml.write_text(
+        "hosts:\n  pve:\n    ssh_host: 10.0.0.10\n    tier: operational\n",
+        encoding="utf-8",
+    )
+
+    sat_path = register_generated_host(
+        hosts_yaml,
+        name="new-vm",
+        ssh_host="ubuntu@10.0.0.50",
+        tier="operational",
+        pve_host="pve",
+        pve_vmid=150,
+        role="docker",
+    )
+    assert sat_path.name == "hosts.generated.yaml"
+    loaded = load_hosts(hosts_yaml)
+    assert "new-vm" in loaded
+    assert loaded["new-vm"].ssh_host == "ubuntu@10.0.0.50"
+    assert loaded["new-vm"].pve_host == "pve"
+    assert loaded["new-vm"].pve_vmid == 150
+
+    with pytest.raises(PolicyError, match="already defined in primary inventory"):
+        register_generated_host(hosts_yaml, name="pve", ssh_host="10.0.0.99")
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    with pytest.raises(PolicyError, match="observer"):
+        register_generated_host(hosts_yaml, name="vm2", ssh_host="10.0.0.51")

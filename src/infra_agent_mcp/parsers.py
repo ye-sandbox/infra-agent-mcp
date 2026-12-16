@@ -29,6 +29,7 @@ class TriageSummary:
     failed_units: tuple[str, ...] = ()
     failed_timers: tuple[str, ...] = ()
     oom_kills: tuple[str, ...] = ()
+    degraded_logs: tuple[str, ...] = ()
 
     @property
     def is_healthy(self) -> bool:
@@ -110,6 +111,7 @@ def parse_triage_output(raw: str) -> TriageSummary:
         failed_units=_parse_systemctl_failed(sections.get("FAILED SYSTEMD UNITS", [])),
         failed_timers=_parse_systemctl_failed(sections.get("FAILED TIMERS", [])),
         oom_kills=_parse_oom_lines(sections.get("RECENT OOM KILLS (24h)", [])),
+        degraded_logs=_non_empty(sections.get("DEGRADED LOGS", [])),
     )
 
 

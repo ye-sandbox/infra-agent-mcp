@@ -56,6 +56,7 @@ from infra_agent_mcp.policy import (
     load_hosts,
     redact_secrets,
     register_bootstrapped_stack,
+    register_generated_host,
     validate_identifier,
     validate_log_grep,
     validate_since,
@@ -365,14 +366,23 @@ async def os_updates(host: str) -> str:
     return await _run_remote(_get_host(host), "os-updates")
 
 
+def _triage_cmd(verbose: bool, with_logs: bool) -> str:
+    parts = ["triage"]
+    if verbose:
+        parts.append("verbose")
+    if with_logs:
+        parts.append("with-logs")
+    return " ".join(parts)
+
+
 @_audited_tool(annotations=_READ)
-async def service_triage(host: str, verbose: bool = False) -> str:
+async def service_triage(host: str, verbose: bool = False, with_logs: bool = False) -> str:
     """Triage a host: failing Docker containers (if installed), failed units/timers, recent OOM kills.
 
-    By default summarizes running containers as a count to save tokens; pass verbose=True to list them.
+    By default summarizes running containers as a count to save tokens; pass verbose=True to list
+    them, and with_logs=True to include filtered error log tails for degraded containers/units.
     """
-    cmd = "triage verbose" if verbose else "triage"
-    return await _run_remote(_get_host(host), cmd)
+    return await _run_remote(_get_host(host), _triage_cmd(verbose, with_logs))
 
 
 def _format_triage_issues(host_name: str, summary: TriageSummary, verbose: bool) -> list[str]:
@@ -384,6 +394,7 @@ def _format_triage_issues(host_name: str, summary: TriageSummary, verbose: bool)
         ("failed_units", summary.failed_units),
         ("failed_timers", summary.failed_timers),
         ("oom_kills_24h", summary.oom_kills),
+        ("degraded_logs", summary.degraded_logs),
     )
     for label, lines in sections:
         if lines:
@@ -398,13 +409,18 @@ def _format_triage_issues(host_name: str, summary: TriageSummary, verbose: bool)
 
 
 @_audited_tool(annotations=_READ)
-async def fleet_triage(hosts: list[str] | None = None, verbose: bool = False) -> str:
+async def fleet_triage(
+    hosts: list[str] | None = None,
+    verbose: bool = False,
+    with_logs: bool = False,
+) -> str:
     """Triage all configured hosts (or a selected subset) in parallel as a compact TSV + issue details.
 
     Healthy hosts produce only one TSV row (omitting verbose systemctl/OOM boilerplate) to save tokens.
+    Pass with_logs=True to include filtered error log tails for degraded containers/units in one call.
     """
     targets = _resolve_target_hosts(hosts)
-    cmd = "triage verbose" if verbose else "triage"
+    cmd = _triage_cmd(verbose, with_logs)
     results = await asyncio.gather(
         *(_run_remote(cfg, cmd) for cfg in targets),
         return_exceptions=True,
@@ -561,6 +577,12 @@ async def stack_logs(
     bounded = max(1, min(lines, 500))
     cmd = _format_log_cmd(f"stack-logs {stack} {bounded}", since, errors_only, grep)
     return await _run_remote(cfg, cmd, keep_tail=True)
+
+
+@_audited_tool(annotations=_READ)
+async def stack_discover(host: str) -> str:
+    """Discover Docker Compose stacks on a host (stacks.conf, docker compose ls, and roots.conf)."""
+    return await _run_remote(_get_host(host), "stack-discover")
 
 
 @_audited_tool(annotations=_READ)
@@ -924,6 +946,99 @@ async def stack_env_set(
 
 
 @_audited_tool(annotations=_WRITE)
+async def stack_deploy_app(
+    host: str,
+    stack: str,
+    root: str = "",
+    source: Literal["git", "bundle", "compose"] = "git",
+    repo_url: str = "",
+    compose_yaml: str = "",
+    branch: str = "main",
+    env_file: str = "",
+    action: Literal["up", "up-build", "pull-up", "deploy"] = "up-build",
+    verify: bool = True,
+    confirm: bool = False,
+) -> str:
+    """Unified 1-call workflow to bootstrap (optional), set .env (optional), start, and verify an app.
+
+    - Provide `root` (+ `source` and `repo_url`/`compose_yaml`) to bootstrap a new stack first.
+    - Provide `env_file` to blind-pipe `.env` before starting containers.
+    - Runs `stack_apply` (`up`, `up-build`, `pull-up`, or `deploy`) and optional post-rollout `verify`.
+    """
+    cfg = _get_host(host)
+    validate_identifier(stack, "stack")
+    if root:
+        check_stack_bootstrap(
+            cfg,
+            root,
+            stack,
+            source,
+            repo_url=repo_url,
+            compose_yaml=compose_yaml,
+            confirm=confirm,
+            branch=branch,
+        )
+    env_content: bytes | None = None
+    if env_file:
+        env_content = await asyncio.to_thread(_read_env_file, env_file)
+
+    sections: list[str] = []
+    if root:
+        if source == "bundle":
+            bundle_bytes = await _create_local_git_bundle(repo_url, branch=branch)
+            boot_out = await _run_remote(
+                cfg,
+                f"stack-bootstrap {root} {stack} bundle {repo_url}",
+                stdin_data=bundle_bytes,
+                timeout_s=_SSH_BUILD_TIMEOUT_S,
+            )
+        elif source == "git":
+            boot_out = await _run_remote(
+                cfg,
+                f"stack-bootstrap {root} {stack} git {repo_url}",
+                timeout_s=_SSH_BUILD_TIMEOUT_S,
+            )
+        else:
+            boot_out = await _run_remote(
+                cfg,
+                f"stack-bootstrap {root} {stack} compose",
+                stdin_data=compose_yaml,
+                timeout_s=_SSH_BUILD_TIMEOUT_S,
+            )
+        register_bootstrapped_stack(
+            _DEFAULT_CONFIG,
+            host,
+            stack,
+            repo_url=repo_url if source in ("git", "bundle") else "",
+        )
+        cfg = _get_host(host)
+        sections.append(f"[bootstrap]\n{boot_out}")
+
+    if env_content is not None:
+        keys = check_stack_env_set(cfg, stack, env_content, confirm=confirm)
+        await _run_remote(cfg, f"stack-env-set {stack}", stdin_data=env_content)
+        sections.append("[env]\n" + "\n".join(f"{k}=[SET]" for k in keys))
+
+    check_stack_apply(cfg, stack, action, confirm)
+    timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
+    auth_payload = (
+        await _resolve_workstation_registry_auth() if action == "pull-up" else None
+    )
+    remote_cmd = (
+        f"stack-apply {stack} {action} with-auth"
+        if auth_payload is not None
+        else f"stack-apply {stack} {action}"
+    )
+    apply_out = await _run_remote(
+        cfg, remote_cmd, stdin_data=auth_payload, timeout_s=timeout_s
+    )
+    if verify:
+        apply_out = await _finalize_verified_rollout(cfg, stack, apply_out)
+    sections.append(f"[apply]\n{apply_out}")
+    return "\n\n".join(sections)
+
+
+@_audited_tool(annotations=_WRITE)
 async def docker_prune(host: str, confirm: bool = False) -> str:
     """Remove dangling images and build cache only (never volumes, networks or containers)."""
     cfg = _get_host(host)
@@ -1054,21 +1169,54 @@ async def host_exec(
     command: str,
     timeout_s: int = 30,
     confirm: bool = False,
+    stack: str = "",
+    tail_lines: int = 0,
 ) -> str:
     """Run a bounded bash command on a non-sensitive host with secret redaction and truncation.
 
-    Use specialized tools (`fleet_triage`, `service_logs`, `stack_updates`, `stack_apply`) first
-    for minimal token usage; use `host_exec` as a facilitator escape hatch when no dedicated
-    tool covers the inspection or operation.
+    Pass `stack` to execute inside that stack's directory, and `tail_lines` (1..500) to keep
+    only the final N lines of output when running verbose commands.
     """
     cfg = _get_host(host)
-    bounded_timeout = check_host_exec(cfg, command, timeout_s=timeout_s, confirm=confirm)
-    return await _run_remote(
+    bounded_timeout = check_host_exec(
+        cfg, command, timeout_s=timeout_s, confirm=confirm, stack=stack
+    )
+    cmd = f"host-exec {bounded_timeout} {stack}" if stack else f"host-exec {bounded_timeout}"
+    out = await _run_remote(
         cfg,
-        f"host-exec {bounded_timeout}",
+        cmd,
         stdin_data=command.encode("utf-8"),
         timeout_s=bounded_timeout + 5,
     )
+    if tail_lines > 0:
+        limit = max(1, min(tail_lines, 500))
+        lines = out.splitlines()
+        if len(lines) > limit:
+            omitted = len(lines) - limit
+            out = f"... ({omitted} earlier lines omitted) ...\n" + "\n".join(lines[-limit:])
+    return out
+
+
+@_audited_tool(annotations=_WRITE)
+async def host_register(
+    name: str,
+    ssh_host: str,
+    tier: Literal["operational", "critical"] = "operational",
+    pve_host: str = "",
+    pve_vmid: int = 0,
+    role: str = "",
+) -> str:
+    """Register a newly provisioned VM/host in hosts.generated.yaml for immediate MCP access."""
+    sat_path = register_generated_host(
+        _DEFAULT_CONFIG,
+        name=name,
+        ssh_host=ssh_host,
+        tier=tier,
+        pve_host=pve_host,
+        pve_vmid=pve_vmid if pve_vmid > 0 else None,
+        role=role,
+    )
+    return f"Registered host '{name}' ({ssh_host}, tier={tier}) in {sat_path.name}."
 
 
 @_audited_tool(annotations=_WRITE)

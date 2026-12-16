@@ -1452,3 +1452,73 @@ def test_host_exec_tool(ssh) -> None:
 
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.host_exec("vault", "uptime", confirm=True))
+
+    # stack + tail_lines ergonomics
+    ssh["proc"] = FakeProc(b"line1\nline2\nline3\nline4\n")
+    out_tail = run(server.host_exec("worker", "pwd", stack="app", tail_lines=2))
+    assert ssh["calls"][-1][-1] == "host-exec 30 app"
+    assert "2 earlier lines omitted" in out_tail
+    assert out_tail.endswith("line3\nline4")
+
+
+def test_triage_with_logs_and_stack_discover(ssh) -> None:
+    raw_triage = (
+        b"=== FAILED CONTAINERS (restarting/exited) ===\n"
+        b"api\tExited (1)\texited\n"
+        b"=== UNHEALTHY CONTAINERS ===\n"
+        b"=== RUNNING CONTAINERS ===\n"
+        b"running: 1 containers (pass verbose=True to list)\n"
+        b"=== FAILED SYSTEMD UNITS ===\n"
+        b"=== FAILED TIMERS ===\n"
+        b"=== RECENT OOM KILLS (24h) ===\n"
+        b"=== DEGRADED LOGS ===\n"
+        b"--- container: api ---\n"
+        b"ERROR boom\n"
+    )
+    ssh["proc"] = FakeProc(raw_triage)
+    out = run(server.service_triage("worker", with_logs=True))
+    assert ssh["calls"][-1][-1] == "triage with-logs"
+    assert "ERROR boom" in out
+
+    ssh["proc"] = FakeProc(raw_triage)
+    fleet_out = run(server.fleet_triage(hosts=["worker"], with_logs=True))
+    assert ssh["calls"][-1][-1] == "triage with-logs"
+    assert "[degraded_logs]" in fleet_out
+    assert "ERROR boom" in fleet_out
+
+    ssh["proc"] = FakeProc(b"STACK\tSTATUS\tDIR\tSOURCE\napp\tconfigured\t/srv/app\tstacks.conf\n")
+    disc_out = run(server.stack_discover("worker"))
+    assert ssh["calls"][-1][-1] == "stack-discover"
+    assert "app\tconfigured" in disc_out
+
+
+def test_stack_deploy_app_and_host_register(ssh, tmp_path) -> None:
+    env_file = tmp_path / "app.env"
+    env_file.write_text("PORT=8080\nSECRET=topsecret\n", encoding="utf-8")
+
+    ssh["proc"] = FakeProc(b"ok\n")
+    out = run(
+        server.stack_deploy_app(
+            host="worker",
+            stack="app",
+            env_file=str(env_file),
+            action="up-build",
+            verify=False,
+        )
+    )
+    cmds = [call[-1] for call in ssh["calls"]]
+    assert cmds == ["stack-env-set app", "stack-apply app up-build"]
+    assert "[env]" in out
+    assert "SECRET=[SET]" in out
+    assert "topsecret" not in out
+    assert "[apply]" in out
+
+    reg_out = run(
+        server.host_register(
+            name="vm-test",
+            ssh_host="ubuntu@10.0.0.88",
+            tier="operational",
+        )
+    )
+    assert "Registered host 'vm-test'" in reg_out
+    assert "vm-test" in server.load_hosts(server._DEFAULT_CONFIG)

@@ -62,14 +62,69 @@ optional_section() {
     fi
 }
 
+stacks_config_has_entries() {
+    [[ -f "$STACKS_CONFIG" ]] && grep -qE '^[[:space:]]*[^#[:space:]]+=' "$STACKS_CONFIG"
+}
+
+# Discover stacks from stacks.conf, running/stopped docker compose projects, and roots.conf.
+# Emits deduplicated TSV lines: STACK\tSTATUS\tDIR\tSOURCE
+discover_stack_entries() {
+    local seen_list=""
+    local s_name s_dir s_status s_cfg s_root_dir d_path
+    if [[ -f "$STACKS_CONFIG" ]]; then
+        while IFS='=' read -r s_name s_dir || [[ -n "$s_name" ]]; do
+            [[ -z "$s_name" || "$s_name" == \#* || -z "$s_dir" ]] && continue
+            validate_ident "$s_name" 2>/dev/null || continue
+            [[ -d "$s_dir" ]] || continue
+            printf '%s\t%s\t%s\t%s\n' "$s_name" "configured" "$s_dir" "stacks.conf"
+            seen_list="${seen_list}${s_name}"$'\n'
+        done < "$STACKS_CONFIG"
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        while IFS=$'\t' read -r s_name s_status s_cfg || [[ -n "$s_name" ]]; do
+            [[ -z "$s_name" || -z "$s_cfg" ]] && continue
+            validate_ident "$s_name" 2>/dev/null || continue
+            if printf '%s' "$seen_list" | grep -qxF -- "$s_name"; then
+                continue
+            fi
+            s_cfg="${s_cfg%%,*}"
+            s_dir=$(dirname "$s_cfg")
+            [[ -d "$s_dir" ]] || continue
+            printf '%s\t%s\t%s\t%s\n' "$s_name" "${s_status:-unknown}" "$s_dir" "docker-compose"
+            seen_list="${seen_list}${s_name}"$'\n'
+        done < <(docker compose ls -a --format '{{.Name}}\t{{.Status}}\t{{.ConfigFiles}}' 2>/dev/null || true)
+    fi
+    if [[ -f "$ROOTS_CONFIG" ]]; then
+        while IFS='=' read -r _r_name s_root_dir || [[ -n "$_r_name" ]]; do
+            [[ -z "$_r_name" || "$_r_name" == \#* || -z "$s_root_dir" || ! -d "$s_root_dir" ]] && continue
+            for d_path in "$s_root_dir"/*/; do
+                [[ -d "$d_path" ]] || continue
+                d_path="${d_path%/}"
+                s_name=$(basename "$d_path")
+                validate_ident "$s_name" 2>/dev/null || continue
+                if printf '%s' "$seen_list" | grep -qxF -- "$s_name"; then
+                    continue
+                fi
+                if [[ -f "${d_path}/compose.yaml" || -f "${d_path}/compose.yml" || -f "${d_path}/docker-compose.yaml" || -f "${d_path}/docker-compose.yml" ]]; then
+                    printf '%s\t%s\t%s\t%s\n' "$s_name" "discovered" "$d_path" "root:${_r_name}"
+                    seen_list="${seen_list}${s_name}"$'\n'
+                fi
+            done
+        done < "$ROOTS_CONFIG"
+    fi
+}
+
 resolve_stack_dir() {
     local stack="$1"
     validate_ident "$stack"
-    [[ -f "$STACKS_CONFIG" ]] || fail "stacks config not found ($STACKS_CONFIG)"
-    local line
-    local dir
-    dir=$(awk -F= -v k="$stack" '$1 == k {print substr($0, length(k) + 2); exit}' "$STACKS_CONFIG")
-    [[ -n "$dir" ]] || fail "stack '$stack' not in allowlist"
+    local dir=""
+    if stacks_config_has_entries; then
+        dir=$(awk -F= -v k="$stack" '$1 == k {print substr($0, length(k) + 2); exit}' "$STACKS_CONFIG")
+        [[ -n "$dir" ]] || fail "stack '$stack' not in allowlist"
+    else
+        dir=$(discover_stack_entries | awk -F'\t' -v k="$stack" '$1 == k {print $3; exit}')
+        [[ -n "$dir" ]] || fail "stack '$stack' not found (no stacks.conf entry and not discovered)"
+    fi
     [[ -d "$dir" ]] || fail "stack directory does not exist: $dir"
     echo "$dir"
 }
@@ -373,21 +428,28 @@ case "$subcmd" in
 
     triage)
         triage_verbose=0
-        if [[ ${#args[@]} -eq 2 && "${args[1]}" == "verbose" ]]; then
-            triage_verbose=1
-        elif [[ ${#args[@]} -ne 1 ]]; then
-            fail "usage: triage [verbose]"
-        fi
+        triage_with_logs=0
+        for triage_arg in "${args[@]:1}"; do
+            case "$triage_arg" in
+                verbose) triage_verbose=1 ;;
+                with-logs) triage_with_logs=1 ;;
+                *) fail "usage: triage [verbose] [with-logs]" ;;
+            esac
+        done
+        failed_ct_out=""
+        unhealthy_ct_out=""
         if command -v docker >/dev/null 2>&1; then
             echo "=== FAILED CONTAINERS (restarting/exited) ==="
-            docker ps -a \
+            failed_ct_out=$(docker ps -a \
                 --filter "status=restarting" \
                 --filter "status=exited" \
-                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true)
+            [[ -n "$failed_ct_out" ]] && printf '%s\n' "$failed_ct_out"
             echo "=== UNHEALTHY CONTAINERS ==="
-            docker ps \
+            unhealthy_ct_out=$(docker ps \
                 --filter "health=unhealthy" \
-                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true
+                --format '{{.Names}}\t{{.Status}}\t{{.State}}' 2>&1 || true)
+            [[ -n "$unhealthy_ct_out" ]] && printf '%s\n' "$unhealthy_ct_out"
             echo "=== RUNNING CONTAINERS ==="
             if (( triage_verbose )); then
                 docker ps --format '{{.Names}}\t{{.Status}}' 2>&1 || true
@@ -400,11 +462,39 @@ case "$subcmd" in
             echo "docker not installed on this host; container checks skipped"
         fi
         echo "=== FAILED SYSTEMD UNITS ==="
-        systemctl --failed --no-pager --plain || true
+        failed_units_out=$(systemctl --failed --no-pager --plain || true)
+        [[ -n "$failed_units_out" ]] && printf '%s\n' "$failed_units_out"
         echo "=== FAILED TIMERS ==="
         systemctl --failed --type=timer --no-pager --plain || true
         echo "=== RECENT OOM KILLS (24h) ==="
         journalctl -k --since "24 hours ago" --no-pager -n 20 -g 'out of memory|oom-kill' 2>&1 || true
+        if (( triage_with_logs )); then
+            echo "=== DEGRADED LOGS ==="
+            if command -v docker >/dev/null 2>&1; then
+                degraded_names=$(printf '%s\n%s\n' "$failed_ct_out" "$unhealthy_ct_out" \
+                    | awk -F'\t' 'NF >= 1 && $1 != "" && !seen[$1]++ {print $1; if (++n >= 5) exit}')
+                while IFS= read -r ct_name; do
+                    [[ -z "$ct_name" ]] && continue
+                    echo "--- container: ${ct_name} ---"
+                    ct_logs=$(docker logs --tail 40 --timestamps "$ct_name" 2>&1 || true)
+                    ct_err=$(printf '%s\n' "$ct_logs" | grep -iEF -- "$LOG_ERRORS_REGEX" | tail -n 20 || true)
+                    if [[ -n "$ct_err" ]]; then
+                        printf '%s\n' "$ct_err"
+                    else
+                        printf '%s\n' "$ct_logs" | tail -n 10
+                    fi
+                done <<< "$degraded_names"
+            fi
+            if [[ -n "$failed_units_out" ]]; then
+                failed_unit_names=$(printf '%s\n' "$failed_units_out" \
+                    | awk '/^[^[:space:]]+\.(service|socket|timer|mount)/ {u=$1; gsub(/^[^a-zA-Z0-9]+/, "", u); if (u != "" && !seen[u]++) {print u; if (++n >= 3) exit}}')
+                while IFS= read -r u_name; do
+                    [[ -z "$u_name" ]] && continue
+                    echo "--- unit: ${u_name} ---"
+                    journalctl -u "$u_name" -n 15 --no-pager --output=short-iso 2>&1 || true
+                done <<< "$failed_unit_names"
+            fi
+        fi
         ;;
 
     pve-status)
@@ -677,6 +767,12 @@ case "$subcmd" in
         systemctl status --no-pager -n 0 -- "${args[1]}" || true
         ;;
 
+    stack-discover)
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: stack-discover"
+        printf 'STACK\tSTATUS\tDIR\tSOURCE\n'
+        discover_stack_entries
+        ;;
+
     stack-plan)
         [[ ${#args[@]} -eq 2 ]] || fail "usage: stack-plan <stack>"
         stack_dir=$(resolve_stack_dir "${args[1]}")
@@ -694,11 +790,18 @@ case "$subcmd" in
         mode="${args[1]}"
         [[ "$mode" == "offline" || "$mode" == "registry" ]] || fail "unsupported stack-updates mode: $mode (use offline or registry)"
         update_stacks=("${args[@]:2}")
-        if [[ ${#update_stacks[@]} -eq 0 && -f "$STACKS_CONFIG" ]]; then
-            while IFS='=' read -r s_name _rest || [[ -n "$s_name" ]]; do
-                [[ -z "$s_name" || "$s_name" == \#* ]] && continue
-                update_stacks+=("$s_name")
-            done < "$STACKS_CONFIG"
+        if [[ ${#update_stacks[@]} -eq 0 ]]; then
+            if stacks_config_has_entries; then
+                while IFS='=' read -r s_name _rest || [[ -n "$s_name" ]]; do
+                    [[ -z "$s_name" || "$s_name" == \#* ]] && continue
+                    update_stacks+=("$s_name")
+                done < "$STACKS_CONFIG"
+            else
+                while IFS=$'\t' read -r s_name _rest || [[ -n "$s_name" ]]; do
+                    [[ -z "$s_name" ]] && continue
+                    update_stacks+=("$s_name")
+                done < <(discover_stack_entries)
+            fi
         fi
         if [[ ${#update_stacks[@]} -eq 0 ]]; then
             printf 'STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n'
@@ -1384,10 +1487,14 @@ case "$subcmd" in
 
     host-exec)
         require_writable
-        [[ ${#args[@]} -eq 2 ]] || fail "usage: host-exec <timeout_s>"
+        [[ ${#args[@]} -eq 2 || ${#args[@]} -eq 3 ]] || fail "usage: host-exec <timeout_s> [stack]"
         exec_timeout="${args[1]}"
         [[ "$exec_timeout" =~ ^[1-9][0-9]*$ ]] || fail "invalid timeout_s: '$exec_timeout'"
         (( exec_timeout <= HOST_EXEC_TIMEOUT_MAX )) || exec_timeout="$HOST_EXEC_TIMEOUT_MAX"
+        if [[ ${#args[@]} -eq 3 ]]; then
+            stack_dir=$(resolve_stack_dir "${args[2]}")
+            cd "$stack_dir"
+        fi
         tmp_exec=$(mktemp)
         trap 'rm -f "$tmp_exec"' EXIT
         head -c $((HOST_EXEC_MAX_BYTES + 1)) > "$tmp_exec"

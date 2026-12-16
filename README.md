@@ -184,7 +184,9 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_sync` | Destructive | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False`, `verify=False` | `stack-sync` (`180s` timeout; creates local git bundle max 50 MiB, pipes over `stdin`, `merge --ff-only`, captures `.infra-agent-prev`, optionally rebuilds; `verify=True` runs `stack-updates offline` + `stack-plan` and auto-triggers `stack-rollback` on failure) |
 | `stack_rollback` | Destructive | `host`, `stack`, `confirm=False` | `stack-rollback` (restores `.infra-agent-prev` git HEAD & container image tags and runs `docker compose up -d`; always requires `confirm=True`) |
 | `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` timeout; clones repo, pipes local git bundle max 50 MiB, or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf` + `hosts.generated.yaml`, rolls back on failure) |
+| `stack_discover` | Read-only | `host` | `stack-discover` (discovers stacks from `stacks.conf`, `docker compose ls -a`, and `roots.conf`) |
 | `stack_env_set` | Destructive | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (blind-pipes local `.env` over `stdin` max 64 KB, atomically writes `0600` `.env`, returns only `KEY=[SET]`) |
+| `stack_deploy_app` | Destructive | `host`, `stack`, `root=""`, `source="git"`, `repo_url=""`, `compose_yaml=""`, `branch="main"`, `env_file=""`, `action="up-build"`, `verify=True`, `confirm=False` | Unified 1-call workflow: optional `stack_bootstrap` + optional `stack_env_set` + `stack_apply` + optional `verify` |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `journal_vacuum` | Destructive | `host`, `vacuum_time=""`, `vacuum_size=""`, `confirm=False` | `journal-vacuum` (bounded `--vacuum-time` `1h..8760h`/`1d..365d`/`1w..52w` and/or `--vacuum-size` `10M..102400M`/`1G..100G`) |
 | `os_security_upgrade` | Destructive | `host`, `confirm=False` | `os-security-upgrade` (`180s` timeout; `apt-get update` + `unattended-upgrade -v` security-only upgrade; requires recent `agent-*` snapshot if PVE-backed) |
@@ -193,6 +195,8 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `pve_snapshot_gc` | Destructive | `host`, `vmid`, `keep=3`, `confirm=False` | `pve-snapshot-gc` (prunes older `agent-*` snapshots keeping newest `1..50`; always requires `confirm=True`) |
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
+| `host_exec` | Destructive | `host`, `command`, `timeout_s=30`, `confirm=False`, `stack=""`, `tail_lines=0` | `host-exec` (bounded bash via `stdin` max 16 KB, timeout `1..180s`, optional `stack` dir and `tail_lines`, redacted output) |
+| `host_register` | Destructive | `name`, `ssh_host`, `tier="operational"`, `pve_host=""`, `pve_vmid=0`, `role=""` | Registers a newly provisioned VM/host in `hosts.generated.yaml` |
 | `self_update` | Destructive | `host`, `confirm=False` | `self-update` (downloads `remote/infra-agent-ctl` from pinned GitHub raw URL, validates `bash -n`, atomically replaces; requires `confirm=True`) |
 
 ### MCP Resources & Prompts

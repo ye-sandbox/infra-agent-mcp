@@ -56,6 +56,8 @@ def test_byte_cap_constants_parity() -> None:
         "GIT_BUNDLE_MAX_BYTES": (policy._GIT_BUNDLE_MAX_BYTES, 52_428_800),
         "ENV_FILE_MAX_BYTES": (policy._ENV_FILE_MAX_BYTES, 65_536),
         "DOCKER_AUTH_MAX_BYTES": (policy._DOCKER_AUTH_MAX_BYTES, 16_384),
+        "HOST_EXEC_MAX_BYTES": (policy._HOST_EXEC_MAX_BYTES, 16_384),
+        "HOST_EXEC_TIMEOUT_MAX": (policy._HOST_EXEC_TIMEOUT_MAX, 180),
     }
     for bash_name, (py_val, canonical) in expected_caps.items():
         bash_val = _bash_int_var(bash_name)

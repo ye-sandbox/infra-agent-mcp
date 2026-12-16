@@ -1895,3 +1895,38 @@ def test_stack_updates_autodiscovery(env) -> None:
     r_empty, _ = call(env, "stack-updates offline")
     assert r_empty.returncode == 0
     assert r_empty.stdout.strip() == "STACK\tRUNNING\tGIT\tIMAGE\tSTATUS"
+
+
+def test_stack_discover_and_host_exec_stack_and_triage_with_logs(env, tmp_path) -> None:
+    # Discover from roots.conf when stacks.conf is absent.
+    (env["conf"] / "stacks.conf").unlink()
+    apps_root = tmp_path / "apps-root"
+    (apps_root / "webapp").mkdir(parents=True)
+    (apps_root / "webapp" / "compose.yaml").write_text("services:\n  web:\n    image: nginx\n")
+    (env["conf"] / "roots.conf").write_text(f"apps={apps_root}\n")
+
+    r_disc, _ = call(env, "stack-discover")
+    assert r_disc.returncode == 0, r_disc.stderr
+    assert "webapp\tdiscovered\t" in r_disc.stdout
+    assert "root:apps" in r_disc.stdout
+
+    # host-exec <timeout> <stack> runs inside the discovered stack dir.
+    r_exec, _ = _call_bootstrap(env, "host-exec 10 webapp", stdin_bytes=b"pwd\n")
+    assert r_exec.returncode == 0, r_exec.stderr
+    assert r_exec.stdout.strip() == str(apps_root / "webapp")
+
+    # triage with-logs fetches degraded container logs in the same call.
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" == "ps" && "$*" == *"status=exited"* ]]; then\n'
+        '  printf "api\\tExited (1)\\texited\\n"\n'
+        'elif [[ "$1" == "logs" ]]; then\n'
+        '  printf "2026-12-16T00:00:00Z INFO boot\\n2026-12-16T00:00:01Z ERROR crash\\n"\n'
+        'fi\n'
+    )
+    (env["bin"] / "docker").chmod(0o755)
+    r_tr, _ = call(env, "triage with-logs")
+    assert r_tr.returncode == 0, r_tr.stderr
+    assert "=== DEGRADED LOGS ===" in r_tr.stdout
+    assert "--- container: api ---" in r_tr.stdout
+    assert "ERROR crash" in r_tr.stdout
