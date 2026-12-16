@@ -147,6 +147,7 @@ _SSH_TIMEOUT_S = 60
 _SSH_BUILD_TIMEOUT_S = 180
 _BUILD_STACK_ACTIONS = ("build", "up-build", "deploy")
 _SNAPSHOT_STACK_ACTIONS = ("deploy", "up-build", "pull-up")
+_VERIFY_STACK_ACTIONS = ("up", "restart", "pull-up", "up-build", "deploy")
 _SNAPSHOT_PVE_GUEST_ACTIONS = ("stop", "reboot")
 _REGISTRY_AUTH_ERROR_RE = re.compile(
     r"unauthorized|authentication required|denied|pull access denied",
@@ -870,12 +871,81 @@ async def fleet_updates(hosts: list[str] | None = None, check_registry: bool = F
     return _truncate(redact_secrets("\n".join(lines)))
 
 
+def _parse_stack_updates_row(output: str, stack: str) -> tuple[int, int, str] | None:
+    """Extract (running, total, status) for `stack` from `stack-updates` TSV output."""
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("STACK\t"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 5 and cols[0] == stack:
+            if "/" not in cols[1]:
+                return None
+            r_str, t_str = cols[1].split("/", 1)
+            try:
+                return int(r_str), int(t_str), cols[4]
+            except ValueError:
+                return None
+    return None
+
+
+async def _verify_stack_rollout(cfg: HostConfig, stack: str) -> tuple[bool, str]:
+    """Run a scoped post-rollout smoke check using `stack-updates` and `stack-plan`."""
+    try:
+        updates_out = await _run_remote(cfg, f"stack-updates offline {stack}")
+    except RuntimeError as exc:
+        return False, f"stack-updates failed: {exc}"
+
+    row = _parse_stack_updates_row(updates_out, stack)
+    if row is None:
+        return False, f"stack-updates did not return a valid status row for '{stack}'"
+
+    running, total, status_col = row
+    if total == 0 or running < total or status_col == "degraded":
+        return False, f"{running}/{total} containers running (status={status_col})"
+
+    try:
+        plan_out = await _run_remote(cfg, f"stack-plan {stack}")
+    except RuntimeError as exc:
+        return False, f"stack-plan failed: {exc}"
+
+    if "(unhealthy)" in plan_out.lower() or re.search(
+        r"\brestarting\b", plan_out, re.IGNORECASE
+    ):
+        return False, "stack-plan reported unhealthy or restarting container(s)"
+
+    return True, f"{running}/{total} containers running, status={status_col}"
+
+
+async def _finalize_verified_rollout(cfg: HostConfig, stack: str, rollout_out: str) -> str:
+    """Verify a rollout and automatically trigger `stack-rollback` if the smoke check fails."""
+    ok, detail = await _verify_stack_rollout(cfg, stack)
+    if ok:
+        return f"{rollout_out}\n\n[verify] OK: {detail}"
+
+    try:
+        rollback_out = await _run_remote(
+            cfg, f"stack-rollback {stack}", timeout_s=_SSH_BUILD_TIMEOUT_S
+        )
+    except RuntimeError as rb_exc:
+        raise RuntimeError(
+            f"Post-rollout smoke check failed for stack '{stack}' on '{cfg.name}': {detail}.\n"
+            f"AUTO-ROLLBACK: FAILED ({rb_exc})"
+        ) from rb_exc
+
+    raise RuntimeError(
+        f"Post-rollout smoke check failed for stack '{stack}' on '{cfg.name}': {detail}.\n"
+        f"AUTO-ROLLBACK: SUCCEEDED\n{rollback_out}"
+    )
+
+
 @_audited_tool(annotations=_WRITE)
 async def stack_apply(
     host: str,
     stack: str,
     action: Literal["pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down"],
     confirm: bool = False,
+    verify: bool = False,
 ) -> str:
     """Apply a scoped Docker Compose action according to host tier policy.
 
@@ -884,9 +954,17 @@ async def stack_apply(
     - build / up-build: build images locally (up-build = config --quiet -> up -d --build -> ps).
     - deploy: git pull --ff-only -> config --quiet -> up -d --build -> ps (180s timeout).
     - down: docker compose down without removing volumes; always requires confirm=True.
+    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) and
+    automatically triggers `stack-rollback` on failure.
     """
     cfg = _get_host(host)
     check_stack_apply(cfg, stack, action, confirm)
+    if verify and action not in _VERIFY_STACK_ACTIONS:
+        allowed = ", ".join(_VERIFY_STACK_ACTIONS)
+        raise PolicyError(
+            f"verify=True is only supported for container-starting actions ({allowed}), "
+            f"not '{action}'."
+        )
     if action in _SNAPSHOT_STACK_ACTIONS and cfg.pve_host and cfg.pve_vmid is not None:
         pve_cfg = _get_host(cfg.pve_host)
         await _require_recent_agent_snapshot(
@@ -907,7 +985,7 @@ async def stack_apply(
         else f"stack-apply {stack} {action}"
     )
     try:
-        return await _run_remote(
+        out = await _run_remote(
             cfg, remote_cmd, stdin_data=auth_payload, timeout_s=timeout_s
         )
     except RuntimeError as exc:
@@ -920,6 +998,9 @@ async def stack_apply(
                 "for GHCR), then retry."
             ) from exc
         raise
+    if verify:
+        return await _finalize_verified_rollout(cfg, stack, out)
+    return out
 
 
 @_audited_tool(annotations=_WRITE)
@@ -990,11 +1071,14 @@ async def stack_sync(
     repo_url: str = "",
     build: bool = True,
     confirm: bool = False,
+    verify: bool = False,
 ) -> str:
     """Sync an allowlisted git-backed stack via a zero-key local git bundle over SSH stdin.
 
     Resolves repo_url (or host.stack_repos[stack]), creates a single-branch bundle locally (max 50 MiB),
     verifies and fast-forwards on the VM, and runs `docker compose up -d --build` when build=True.
+    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) and
+    automatically triggers `stack-rollback` on failure.
     """
     cfg = _get_host(host)
     effective_repo = check_stack_sync(
@@ -1010,12 +1094,15 @@ async def stack_sync(
         )
     bundle_bytes = await _create_local_git_bundle(effective_repo, branch=branch)
     mode = "build" if build else "pull-only"
-    return await _run_remote(
+    out = await _run_remote(
         cfg,
         f"stack-sync {stack} {branch} {mode}",
         stdin_data=bundle_bytes,
         timeout_s=_SSH_BUILD_TIMEOUT_S,
     )
+    if verify:
+        return await _finalize_verified_rollout(cfg, stack, out)
+    return out
 
 
 @_audited_tool(annotations=_WRITE)

@@ -1161,3 +1161,116 @@ def test_stack_rollback_tool(ssh) -> None:
 
     with pytest.raises(PolicyError, match="sensitive"):
         asyncio.run(server.stack_rollback("vault", "app", confirm=True))
+
+
+def test_stack_apply_verify_rejects_non_starting_actions(ssh) -> None:
+    for action in ("down", "pull", "build"):
+        with pytest.raises(PolicyError, match="verify=True"):
+            run(server.stack_apply("worker", "app", action, confirm=True, verify=True))
+    assert ssh["calls"] == []
+
+
+def test_stack_apply_verify_passes_when_healthy(ssh, monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        calls.append(remote_cmd)
+        if remote_cmd == "stack-updates offline app":
+            return FakeProc(b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t2/2\tsynced\tin-sync\tok\n")
+        if remote_cmd == "stack-plan app":
+            return FakeProc(b"compose config: OK\napp-web-1   Up 5 seconds (healthy)\n")
+        return FakeProc(b"deployed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    out = run(server.stack_apply("worker", "app", "up-build", verify=True))
+    assert "deployed" in out
+    assert "[verify] OK: 2/2 containers running, status=ok" in out
+    assert calls == ["stack-apply app up-build", "stack-updates offline app", "stack-plan app"]
+
+
+def test_stack_apply_verify_auto_rollbacks_on_degraded_and_unhealthy(ssh, monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_exec_degraded(*cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        calls.append(remote_cmd)
+        if remote_cmd == "stack-updates offline app":
+            return FakeProc(
+                b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t1/2\tsynced\tin-sync\tdegraded\n"
+            )
+        if remote_cmd == "stack-rollback app":
+            return FakeProc(b"rolled back to abc123")
+        return FakeProc(b"deployed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_degraded)
+    with pytest.raises(RuntimeError, match="AUTO-ROLLBACK: SUCCEEDED") as exc_info:
+        run(server.stack_apply("worker", "app", "pull-up", verify=True))
+    assert "1/2 containers running" in str(exc_info.value)
+    assert "rolled back to abc123" in str(exc_info.value)
+    assert calls == ["stack-apply app pull-up", "stack-updates offline app", "stack-rollback app"]
+
+    calls.clear()
+
+    async def fake_exec_unhealthy(*cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        calls.append(remote_cmd)
+        if remote_cmd == "stack-updates offline app":
+            return FakeProc(b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t2/2\tsynced\tin-sync\tok\n")
+        if remote_cmd == "stack-plan app":
+            return FakeProc(b"compose config: OK\napp-web-1   Up 5 seconds (unhealthy)\n")
+        if remote_cmd == "stack-rollback app":
+            return FakeProc(b"rolled back")
+        return FakeProc(b"deployed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec_unhealthy)
+    with pytest.raises(RuntimeError, match="AUTO-ROLLBACK: SUCCEEDED"):
+        run(server.stack_apply("worker", "app", "up", verify=True))
+    assert calls == [
+        "stack-apply app up",
+        "stack-updates offline app",
+        "stack-plan app",
+        "stack-rollback app",
+    ]
+
+
+def test_stack_apply_verify_surfaces_rollback_failure(ssh, monkeypatch) -> None:
+    async def fake_exec(*cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        if remote_cmd == "stack-updates offline app":
+            return FakeProc(
+                b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t0/1\tsynced\tin-sync\tdegraded\n"
+            )
+        if remote_cmd == "stack-rollback app":
+            return FakeProc(b"", b"no .infra-agent-prev", rc=1)
+        return FakeProc(b"deployed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(RuntimeError, match="AUTO-ROLLBACK: FAILED") as exc_info:
+        run(server.stack_apply("worker", "app", "restart", verify=True))
+    assert "no .infra-agent-prev" in str(exc_info.value)
+
+
+def test_stack_sync_verify_and_auto_rollback(ssh, monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        return b"BUNDLE"
+
+    async def fake_exec(*cmd, **kwargs):
+        remote_cmd = cmd[-1]
+        calls.append(remote_cmd)
+        if remote_cmd == "stack-updates offline app":
+            return FakeProc(
+                b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t0/0\tsynced\tin-sync\tdegraded\n"
+            )
+        if remote_cmd == "stack-rollback app":
+            return FakeProc(b"restored prev")
+        return FakeProc(b"synced")
+
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    with pytest.raises(RuntimeError, match="AUTO-ROLLBACK: SUCCEEDED"):
+        run(server.stack_sync("worker", "app", verify=True))
+    assert calls == ["stack-sync app main build", "stack-updates offline app", "stack-rollback app"]
