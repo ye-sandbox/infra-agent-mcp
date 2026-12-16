@@ -158,6 +158,23 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | `stack_env_set` | Destrutiva | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (envia `.env` local via `stdin` máx. 64 KB sem ecoar valores, grava `.env` `0600` atomicamente, retorna apenas `KEY=[SET]`) |
 | `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
 
+### Resources e Prompts MCP
+
+**Resources Somente Leitura:**
+
+| URI | MIME Type | Descrição |
+|---|---|---|
+| `infra://hosts` | `application/json` | Resumo higienizado dos hosts configurados, tiers, `INFRA_AGENT_MODE` e allowlists de stacks/units/VMIDs/raízes (sem `ssh_host` ou credenciais) |
+| `infra://profiles/{host}` | `text/markdown` | Lê `profiles/<host>.md` confinado a `profiles/`, com redação de segredos e truncamento |
+| `infra://audit/summary` | `text/plain` | Resumo recente das invocações locais das tools MCP a partir de `INFRA_AGENT_AUDIT_LOG` |
+
+**Prompts Reutilizáveis:**
+
+| Prompt | Argumentos | Fluxo |
+|---|---|---|
+| `triage_fleet` | `hosts=""` | Triagem somente leitura: `list_hosts` -> `fleet_triage` -> `service_logs` / `stack_logs` filtrados |
+| `safe_stack_deploy` | `host`, `stack` | Deploy seguro por tier: `stack_plan` -> `stack_updates` -> `stack_sync` ou `stack_apply(verify=True)` (respeitando `CHANGE_REQUEST`) -> `stack_logs` |
+
 ### Fluxos de Deploy Padronizados
 
 1. **Bundle Local sem Chave na VM (padrão para builds na VM sem GHCR):**

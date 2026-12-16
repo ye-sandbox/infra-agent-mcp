@@ -1356,3 +1356,108 @@ def test_stack_sync_verify_and_auto_rollback(ssh, monkeypatch) -> None:
     with pytest.raises(RuntimeError, match="AUTO-ROLLBACK: SUCCEEDED"):
         run(server.stack_sync("worker", "app", verify=True))
     assert calls == ["stack-sync app main build", "stack-updates offline app", "stack-rollback app"]
+
+
+def test_mcp_resources_hosts_profiles_and_audit(ssh, monkeypatch, tmp_path) -> None:
+    import json
+
+    from mcp.server.fastmcp.exceptions import ResourceError
+
+    # Static resources and resource templates are registered on FastMCP.
+    static_uris = {str(r.uri) for r in run(server.mcp.list_resources())}
+    assert {"infra://hosts", "infra://audit/summary"} <= static_uris
+    template_uris = {t.uriTemplate for t in run(server.mcp.list_resource_templates())}
+    assert "infra://profiles/{host}" in template_uris
+
+    # 1. infra://hosts returns sanitized JSON without ssh_host.
+    hosts_res = list(run(server.mcp.read_resource("infra://hosts")))
+    assert hosts_res[0].mime_type == "application/json"
+    hosts_payload = json.loads(hosts_res[0].content)
+    assert hosts_payload["operation_mode"] == "standard"
+    by_name = {h["name"]: h for h in hosts_payload["hosts"]}
+    assert set(by_name) == {"worker", "core", "vault"}
+    assert "ssh_host" not in by_name["worker"]
+    assert by_name["worker"]["allowed_stacks"] == ["app"]
+
+    # 2. infra://profiles/{host} reads, redacts, truncates, and blocks traversal.
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    monkeypatch.setattr(server, "_PROFILES_DIR", profiles_dir)
+
+    (profiles_dir / "worker.md").write_text(
+        "# worker\nAPI_TOKEN=ghp_1234567890abcdef1234567890abcdef\nnotes=ok\n",
+        encoding="utf-8",
+    )
+    prof_res = list(run(server.mcp.read_resource("infra://profiles/worker")))
+    assert prof_res[0].mime_type == "text/markdown"
+    assert "ghp_1234567890" not in prof_res[0].content
+    assert "API_TOKEN=[REDACTED]" in prof_res[0].content
+    assert "notes=ok" in prof_res[0].content
+
+    # Missing profile returns a clear message.
+    missing_res = list(run(server.mcp.read_resource("infra://profiles/core")))
+    assert "Profile not found" in missing_res[0].content
+
+    # Truncation applies when output exceeds INFRA_AGENT_MAX_OUTPUT_CHARS.
+    monkeypatch.setenv("INFRA_AGENT_MAX_OUTPUT_CHARS", "15")
+    trunc_res = list(run(server.mcp.read_resource("infra://profiles/worker")))
+    assert "[output truncated:" in trunc_res[0].content
+    monkeypatch.delenv("INFRA_AGENT_MAX_OUTPUT_CHARS")
+
+    # Path traversal and symlink escapes fail closed.
+    for bad_host in ("-bad", ".hidden", "a..b", "%2e%2e", "bad/sub"):
+        with pytest.raises(PolicyError, match="Invalid host"):
+            run(server.resource_profile(bad_host))
+        with pytest.raises((ResourceError, ValueError)):
+            run(server.mcp.read_resource(f"infra://profiles/{bad_host}"))
+
+    outside = tmp_path / "secret.md"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+    (profiles_dir / "escape.md").symlink_to(outside)
+    with pytest.raises(PolicyError, match="escapes"):
+        run(server.resource_profile("escape"))
+    with pytest.raises((ResourceError, ValueError)):
+        run(server.mcp.read_resource("infra://profiles/escape"))
+
+    # 3. infra://audit/summary returns local audit summary.
+    audit_file = tmp_path / "resource-audit.jsonl"
+    monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", str(audit_file))
+    run(server.host_vitals("worker"))
+    audit_res = list(run(server.mcp.read_resource("infra://audit/summary")))
+    assert audit_res[0].mime_type == "text/plain"
+    assert "host_vitals\t1\t1\t0\t0" in audit_res[0].content
+
+
+def test_mcp_prompts_triage_and_safe_stack_deploy() -> None:
+    prompts = {p.name: p for p in run(server.mcp.list_prompts())}
+    assert {"triage_fleet", "safe_stack_deploy"} <= set(prompts)
+
+    # triage_fleet default and scoped hosts
+    triage_all = run(server.mcp.get_prompt("triage_fleet"))
+    triage_text = triage_all.messages[0].content.text
+    assert "list_hosts" in triage_text
+    assert "fleet_triage" in triage_text
+    assert "stack_logs" in triage_text and "service_logs" in triage_text
+
+    triage_scoped = run(server.mcp.get_prompt("triage_fleet", {"hosts": "worker, core"}))
+    assert "['worker', 'core']" in triage_scoped.messages[0].content.text
+
+    with pytest.raises(ValueError, match="Invalid host"):
+        run(server.mcp.get_prompt("triage_fleet", {"hosts": "worker,../bad"}))
+
+    # safe_stack_deploy workflow and validation
+    deploy = run(server.mcp.get_prompt("safe_stack_deploy", {"host": "worker", "stack": "app"}))
+    deploy_text = deploy.messages[0].content.text
+    for expected in (
+        "stack_plan",
+        "stack_updates",
+        "stack_sync",
+        "stack_apply",
+        "verify=True",
+        "CHANGE_REQUEST",
+        "stack_logs",
+    ):
+        assert expected in deploy_text
+
+    with pytest.raises(ValueError, match="Invalid stack"):
+        run(server.mcp.get_prompt("safe_stack_deploy", {"host": "worker", "stack": "-bad"}))

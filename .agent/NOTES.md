@@ -52,6 +52,16 @@
 | `unit_restart(host, unit, confirm)` | `unit-restart <unit>` | `operational` (direct) / `critical` (`confirm=True`) / `sensitive` (denied) | Requires `unit in restart_units`. Blocked remotely if `/etc/infra-agent-ctl/mode` == `readonly`. |
 | `self_update(host, confirm)` | `self-update` | `operational` & `critical` (`confirm=True`) / `sensitive` (denied) | Downloads `remote/infra-agent-ctl` only from pinned GitHub raw `https://` URL, validates shebang + `bash -n`, skips if `cmp -s` identical, atomically replaces via `install` + `mv`. Blocked if `mode` == `readonly`. |
 
+### 1b. Read-Only MCP Resources & Prompts (`server.py`)
+
+| Primitive | Identifier | Behavior & Guardrails |
+|---|---|---|
+| Resource (`application/json`) | `infra://hosts` | Sanitized summary of hosts, tiers, `INFRA_AGENT_MODE`, and allowlists (omits `ssh_host`, redacted). |
+| Resource (`text/markdown`) | `infra://profiles/{host}` | Reads `profiles/<host>.md` (`validate_identifier`, symlink/path confined to `profiles/`, `redact_secrets` + `_truncate`). |
+| Resource (`text/plain`) | `infra://audit/summary` | Local audit summary via `summarize_audit(resolve_audit_log_path(_DEFAULT_CONFIG))`. |
+| Prompt | `triage_fleet(hosts="")` | Read-only workflow: `list_hosts` -> `fleet_triage` -> filtered `service_logs` / `stack_logs`. |
+| Prompt | `safe_stack_deploy(host, stack)` | Safe deploy workflow: `stack_plan` -> `stack_updates` -> `stack_sync` or `stack_apply(verify=True)` (respecting `CHANGE_REQUEST`) -> `stack_logs`. |
+
 ### 2. Cross-Boundary Security Invariants
 
 - **Identifier Regex:** `^[a-zA-Z0-9][a-zA-Z0-9._-]*$` + reject `".."` MUST match identically in [`src/infra_agent_mcp/policy.py`](../src/infra_agent_mcp/policy.py) (`validate_identifier`) and [`remote/infra-agent-ctl`](../remote/infra-agent-ctl) (`validate_ident`).

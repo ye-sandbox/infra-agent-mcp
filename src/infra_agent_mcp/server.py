@@ -174,6 +174,7 @@ def _audited_tool(
     return decorator
 
 _DEFAULT_CONFIG = Path(os.environ.get("INFRA_AGENT_HOSTS", "hosts.yaml"))
+_PROFILES_DIR = Path(__file__).resolve().parent.parent.parent / "profiles"
 _encode_basic_auth = ssh.encode_basic_auth
 _max_output_chars = ssh.max_output_chars
 
@@ -318,30 +319,32 @@ def _require_stack(cfg: HostConfig, stack: str) -> None:
         )
 
 
+def _serialize_host_summary(h: HostConfig, mode: str) -> dict[str, object]:
+    """Return a sanitized host inventory summary without SSH targets or credentials."""
+    return {
+        "name": h.name,
+        "tier": h.tier,
+        "operation_mode": mode,
+        "allowed_stacks": list(h.allowed_stacks),
+        "allowed_units": list(h.allowed_units),
+        "allowed_containers": list(h.allowed_containers),
+        "containers_scope": "allowlist" if h.allowed_containers else "any",
+        "restart_units": list(h.restart_units),
+        "allowed_vmids": list(h.allowed_vmids),
+        "allowed_stack_roots": list(h.allowed_stack_roots),
+        "allowed_repo_prefixes": list(h.allowed_repo_prefixes),
+        "stack_repos": dict(h.stack_repos),
+        "role": h.role,
+        "tags": list(h.tags),
+    }
+
+
 @_audited_tool(annotations=_READ)
 async def list_hosts() -> list[dict[str, object]]:
     """List configured infrastructure hosts, their permission tiers, operation mode and allowlists."""
     mode = get_operation_mode()
     hosts = load_hosts(_DEFAULT_CONFIG)
-    return [
-        {
-            "name": h.name,
-            "tier": h.tier,
-            "operation_mode": mode,
-            "allowed_stacks": list(h.allowed_stacks),
-            "allowed_units": list(h.allowed_units),
-            "allowed_containers": list(h.allowed_containers),
-            "containers_scope": "allowlist" if h.allowed_containers else "any",
-            "restart_units": list(h.restart_units),
-            "allowed_vmids": list(h.allowed_vmids),
-            "allowed_stack_roots": list(h.allowed_stack_roots),
-            "allowed_repo_prefixes": list(h.allowed_repo_prefixes),
-            "stack_repos": dict(h.stack_repos),
-            "role": h.role,
-            "tags": list(h.tags),
-        }
-        for h in hosts.values()
-    ]
+    return [_serialize_host_summary(h, mode) for h in hosts.values()]
 
 
 @_audited_tool(annotations=_READ)
@@ -1061,6 +1064,88 @@ async def audit_summary(since_hours: int = 168, host: str = "") -> str:
         resolve_audit_log_path(_DEFAULT_CONFIG),
         since_hours=since_hours,
         host=host,
+    )
+
+
+@mcp.resource("infra://hosts", mime_type="application/json")
+async def resource_hosts() -> str:
+    """Read-only JSON summary of configured hosts, tiers, operation mode, and allowlists."""
+    mode = get_operation_mode()
+    hosts = load_hosts(_DEFAULT_CONFIG)
+    payload = {
+        "operation_mode": mode,
+        "hosts": [_serialize_host_summary(h, mode) for h in hosts.values()],
+    }
+    return redact_secrets(json.dumps(payload, indent=2))
+
+
+@mcp.resource("infra://profiles/{host}", mime_type="text/markdown")
+async def resource_profile(host: str) -> str:
+    """Read a host's local operational profile (`profiles/<host>.md`), redacted and confined."""
+    validate_identifier(host, "host")
+    profiles_root = _PROFILES_DIR.resolve()
+    target = (profiles_root / f"{host}.md").resolve()
+    # INVARIANT: confine profile reads strictly inside profiles/ even through symlinks.
+    if not target.is_relative_to(profiles_root):
+        raise PolicyError(f"Profile path escapes profiles directory for host '{host}'.")
+    if not target.is_file():
+        return f"Profile not found for host '{host}' (expected {host}.md in profiles/)."
+    raw = target.read_text(encoding="utf-8", errors="replace")
+    return _truncate(redact_secrets(raw))
+
+
+@mcp.resource("infra://audit/summary", mime_type="text/plain")
+async def resource_audit_summary() -> str:
+    """Read-only summary of recent local MCP tool invocations."""
+    return summarize_audit(resolve_audit_log_path(_DEFAULT_CONFIG))
+
+
+@mcp.prompt()
+def triage_fleet(hosts: str = "") -> str:
+    """Read-only troubleshooting workflow across the fleet or selected hosts."""
+    selected: list[str] = []
+    if hosts.strip():
+        for raw_name in hosts.split(","):
+            name = raw_name.strip()
+            if name:
+                validate_identifier(name, "host")
+                selected.append(name)
+    scope = f"hosts={selected}" if selected else "all configured hosts"
+    return (
+        f"Run a strictly read-only infrastructure triage for {scope}:\n"
+        "1. Call `list_hosts` (or read `infra://hosts`) to inspect tiers, `INFRA_AGENT_MODE`, "
+        "and allowlisted stacks/units.\n"
+        f"2. Call `fleet_triage` ({scope}, `verbose=False`) to get the compact health TSV and "
+        "identify degraded containers, failed systemd units/timers, or 24h OOM kills.\n"
+        "3. For any degraded target only, fetch bounded filtered logs using `stack_logs` or "
+        "`service_logs` with `since` (e.g. `'1h'`), `errors_only=True`, and `grep` to minimize "
+        "token usage, plus `unit_status` or `host_vitals` if resource pressure is suspected.\n"
+        "4. Summarize root causes and recommended next actions without performing mutations."
+    )
+
+
+@mcp.prompt()
+def safe_stack_deploy(host: str, stack: str) -> str:
+    """Safe, tier-aware deployment workflow for an allowlisted Compose stack."""
+    validate_identifier(host, "host")
+    validate_identifier(stack, "stack")
+    return (
+        f"Deploy stack '{stack}' on host '{host}' safely:\n"
+        f"1. Inspect `list_hosts` (or `infra://hosts`) and `infra://profiles/{host}` to check "
+        "the host tier (`operational`, `critical`, `sensitive`), `INFRA_AGENT_MODE`, maintenance "
+        "windows, and whether `pve_host`/`pve_vmid` requires a recent `agent-*` snapshot.\n"
+        f"2. Run `stack_plan(host='{host}', stack='{stack}')` and "
+        f"`stack_updates(host='{host}')` (or `check_registry=True` for prebuilt registry images) "
+        "to review current config, container health, and git/image drift.\n"
+        "3. If `sensitive` tier or `observer` mode applies, stop and report read-only findings.\n"
+        "4. If PVE-backed without a recent `agent-*` snapshot, create one via "
+        "`pve_snapshot_action` before mutating.\n"
+        "5. Execute the update using `stack_sync(..., verify=True)` for zero-key git bundle "
+        "stacks or `stack_apply(..., action='pull-up'|'up-build'|'deploy', verify=True)` for "
+        "registry/VM-built stacks. If a `CHANGE_REQUEST` is returned, inspect `review_tool` "
+        "output and obtain explicit confirmation before retrying with `confirm=True`.\n"
+        f"6. Confirm post-rollout health with `stack_logs(host='{host}', stack='{stack}', "
+        "lines=50, since='15m', errors_only=True)`."
     )
 
 

@@ -195,6 +195,23 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 | `self_update` | Destructive | `host`, `confirm=False` | `self-update` (downloads `remote/infra-agent-ctl` from pinned GitHub raw URL, validates `bash -n`, atomically replaces; requires `confirm=True`) |
 
+### MCP Resources & Prompts
+
+**Read-only Resources:**
+
+| URI | MIME Type | Description |
+|---|---|---|
+| `infra://hosts` | `application/json` | Sanitized summary of configured hosts, tiers, `INFRA_AGENT_MODE`, and allowlisted stacks/units/VMIDs/roots (no `ssh_host` or credentials) |
+| `infra://profiles/{host}` | `text/markdown` | Reads `profiles/<host>.md` confined to `profiles/`, with secret redaction and output truncation |
+| `infra://audit/summary` | `text/plain` | Recent local MCP tool invocation summary from `INFRA_AGENT_AUDIT_LOG` |
+
+**Reusable Prompts:**
+
+| Prompt | Arguments | Workflow |
+|---|---|---|
+| `triage_fleet` | `hosts=""` | Read-only triage: `list_hosts` -> `fleet_triage` -> filtered `service_logs` / `stack_logs` |
+| `safe_stack_deploy` | `host`, `stack` | Tier-aware deploy: `stack_plan` -> `stack_updates` -> `stack_sync` or `stack_apply(verify=True)` (respecting `CHANGE_REQUEST`) -> `stack_logs` |
+
 ### Zero-Token Cron Pre-Check (`infra-agent-check`)
 
 For scheduled agent pipelines (such as Hermes Agent cron gates), `infra-agent-check` inspects the fleet deterministically with **0 LLM tokens** and outputs `{"wakeAgent": false}` when nothing actionable changed, or a compact secret-redacted JSON diff when new failures, stack drift, or new listening sockets appear:
