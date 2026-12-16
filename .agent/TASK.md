@@ -7,7 +7,10 @@
 
 ## Active Task
 
-*(none — roadmap complete; awaiting next task or release)*
+- **[24.2] Safe, Backward-Compatible Modularization (`redaction.py` + `ssh.py`)**
+  - [ ] Extract `redact_secrets` and its regexes from `src/infra_agent_mcp/policy.py` into `src/infra_agent_mcp/redaction.py` with re-exports in `policy.py`
+  - [ ] Extract SSH/Git/registry-auth subprocess execution and timeout/command constants from `src/infra_agent_mcp/server.py` into `src/infra_agent_mcp/ssh.py` preserving re-exports and monkeypatch compatibility
+  - [ ] Run all DoD checks and verify `test_server.py`, `test_check.py`, `test_policy.py`, and `test_contract_parity.py` pass without breaking existing mock targets
 
 ---
 
@@ -15,6 +18,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [24.1] | Add GitHub Actions CI and cross-boundary contract parity tests | `9641052` | 2026-12-16 |
 | [23.2] | Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` | `4aff9f7` | 2026-12-15 |
 | [23.1] | Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py` | `23dc86c` | 2026-12-15 |
 | [22.3] | Add transactional rollout smoke check (`verify=True` with auto-rollback) in `server.py` | `cbccdd1` | 2026-12-15 |
