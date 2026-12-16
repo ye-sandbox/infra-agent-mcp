@@ -22,7 +22,7 @@ Use this playbook for complex SSH maintenance tasks that exceed scoped MCP mutat
    - If the requested maintenance conflicts with a Do-Not-Touch rule, stop and request explicit human approval.
 3. Capture baseline state using read-only MCP tools where available:
    - `pve_status(host=<pve-host>)`
-   - `host_vitals(host=<vm>)` and `service_triage(host=<vm>)` (if `infra-agent-ctl` is installed on the guest)
+   - `host_vitals(host=<vm>)`, `service_triage(host=<vm>)`, and `os_updates(host=<vm>)` (if `infra-agent-ctl` is installed on the guest)
 
 ## Step 2: Mandatory Pre-Change Snapshot Gate
 
@@ -38,10 +38,13 @@ Use this playbook for complex SSH maintenance tasks that exceed scoped MCP mutat
 ## Step 3: Execute Maintenance Over SSH Safely
 
 1. Dry-run / preview before mutating whenever supported:
-   - Debian/Ubuntu: `apt-get update && apt-get -s upgrade` (or simulate the specific CVE package upgrade).
+   - Debian/Ubuntu (MCP): `os_updates(host=<vm>)` (read-only `apt-get -s -q upgrade`, `/var/run/reboot-required`, and `needrestart -b -r l`).
+   - Debian/Ubuntu (SSH): `apt-get update && apt-get -s upgrade` (or simulate the specific CVE package upgrade).
    - RHEL/Fedora: `dnf check-update` / `dnf upgrade --assumeno`.
    - Docker Compose: `stack_plan` (or `docker compose config --quiet`).
-2. Apply the minimal, scoped change over SSH (`ssh -T -o BatchMode=yes <ssh-alias> ...`), pinning exact package names/versions for CVE remediations rather than running broad unrelated upgrades unless requested.
+2. Prefer scoped MCP mutations when they cover the task:
+   - Security-only Debian/Ubuntu patching: `os_security_upgrade(host=<vm>, confirm=...)` (enforces the recent `agent-*` snapshot gate when `pve_host`/`pve_vmid` are configured, runs `apt-get update` + `unattended-upgrade -v`, and reports `reboot-required` / `needrestart`).
+   - Otherwise apply the minimal, scoped change over SSH (`ssh -T -o BatchMode=yes <ssh-alias> ...`), pinning exact package names/versions for CVE remediations rather than running broad unrelated upgrades unless requested.
 3. If a reboot is required (e.g., kernel or `systemd` upgrade, `/var/run/reboot-required`), request human confirmation and use `pve_guest_action(host=<pve-host>, vmid=<vmid>, action="reboot", confirm=True)` or coordinate a clean guest reboot.
 
 ## Step 4: Post-Change Smoke Tests

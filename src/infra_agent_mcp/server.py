@@ -40,6 +40,7 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_journal_vacuum,
+    check_os_security_upgrade,
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
@@ -590,6 +591,12 @@ async def list_hosts() -> list[dict[str, object]]:
 async def host_vitals(host: str) -> str:
     """Check uptime, CPU count, RAM, disk and Docker disk usage on a host."""
     return await _run_remote(_get_host(host), "vitals")
+
+
+@_audited_tool(annotations=_READ)
+async def os_updates(host: str) -> str:
+    """Check pending apt upgrades, reboot-required status, and needrestart summary (read-only)."""
+    return await _run_remote(_get_host(host), "os-updates")
 
 
 @_audited_tool(annotations=_READ)
@@ -1181,6 +1188,25 @@ async def journal_vacuum(
     if v_size:
         args.append(f"size={v_size}")
     return await _run_remote(cfg, " ".join(args))
+
+
+@_audited_tool(annotations=_WRITE)
+async def os_security_upgrade(host: str, confirm: bool = False) -> str:
+    """Apply security-only OS upgrades via unattended-upgrade.
+
+    Requires a recent agent-* snapshot when pve_host and pve_vmid are configured.
+    """
+    cfg = _get_host(host)
+    check_os_security_upgrade(cfg, confirm)
+    if cfg.pve_host and cfg.pve_vmid is not None:
+        pve_cfg = _get_host(cfg.pve_host)
+        await _require_recent_agent_snapshot(
+            pve_cfg,
+            cfg.pve_vmid,
+            cfg.snapshot_max_age_hours,
+            f"os_security_upgrade on '{cfg.name}'",
+        )
+    return await _run_remote(cfg, "os-security-upgrade", timeout_s=_SSH_BUILD_TIMEOUT_S)
 
 
 @_audited_tool(annotations=_WRITE)

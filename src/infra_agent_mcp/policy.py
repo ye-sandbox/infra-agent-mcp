@@ -914,6 +914,22 @@ def check_journal_vacuum(
     return v_time, v_size
 
 
+def check_os_security_upgrade(host: HostConfig, confirm: bool) -> None:
+    """Enforce per-tier and global operation mode policy for security-only OS upgrades."""
+    mode = _check_writable(host, "OS security upgrade")
+    _require_confirm(
+        host,
+        mode,
+        "OS security upgrade (unattended-upgrade)",
+        confirm,
+        tool="os_security_upgrade",
+        target=host.name,
+        action="upgrade",
+        review_tool="os_updates",
+        review_hint=" after reviewing os_updates",
+    )
+
+
 def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bool) -> None:
     """Enforce per-tier and global operation mode policy for Proxmox guest start/stop/reboot."""
     if action not in ("start", "stop", "reboot"):

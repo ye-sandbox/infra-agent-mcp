@@ -166,6 +166,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `list_hosts` | Read-only | *(none)* | *(local YAML)* |
 | `audit_summary` | Read-only | `since_hours=168`, `host=""` | *(local JSONL)* |
 | `host_vitals` | Read-only | `host: str` | `vitals` |
+| `os_updates` | Read-only | `host: str` | `os-updates` (read-only `apt-get -s -q upgrade`, `/var/run/reboot-required`, `needrestart -b -r l`) |
 | `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
 | `fleet_triage` | Read-only | `hosts: list[str] \| None = None`, `verbose=False` | `triage [verbose]` *(parallel across hosts)* |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
@@ -186,6 +187,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_env_set` | Destructive | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (blind-pipes local `.env` over `stdin` max 64 KB, atomically writes `0600` `.env`, returns only `KEY=[SET]`) |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `journal_vacuum` | Destructive | `host`, `vacuum_time=""`, `vacuum_size=""`, `confirm=False` | `journal-vacuum` (bounded `--vacuum-time` `1h..8760h`/`1d..365d`/`1w..52w` and/or `--vacuum-size` `10M..102400M`/`1G..100G`) |
+| `os_security_upgrade` | Destructive | `host`, `confirm=False` | `os-security-upgrade` (`180s` timeout; `apt-get update` + `unattended-upgrade -v` security-only upgrade; requires recent `agent-*` snapshot if PVE-backed) |
 | `pve_guest_action` | Destructive | `host`, `vmid`, `action="start"\|"stop"\|"reboot"`, `confirm=False` | `pve-guest` |
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
 | `pve_snapshot_gc` | Destructive | `host`, `vmid`, `keep=3`, `confirm=False` | `pve-snapshot-gc` (prunes older `agent-*` snapshots keeping newest `1..50`; always requires `confirm=True`) |

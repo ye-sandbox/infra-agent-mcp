@@ -6,6 +6,7 @@ from infra_agent_mcp.policy import (
     PolicyError,
     check_docker_prune,
     check_journal_vacuum,
+    check_os_security_upgrade,
     check_pve_guest_action,
     check_pve_notes_set,
     check_pve_snapshot_action,
@@ -302,6 +303,29 @@ def test_journal_vacuum_validation_and_tiers() -> None:
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
     with pytest.raises(PolicyError, match="sensitive"):
         check_journal_vacuum(sens, "7d", "", confirm=True)
+
+
+def test_os_security_upgrade_tiers(monkeypatch) -> None:
+    op = HostConfig(name="w", ssh_host="w", tier="operational")
+    check_os_security_upgrade(op, confirm=False)
+
+    crit = HostConfig(name="c", ssh_host="c", tier="critical")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_os_security_upgrade(crit, confirm=False)
+    check_os_security_upgrade(crit, confirm=True)
+
+    sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_os_security_upgrade(sens, confirm=True)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_os_security_upgrade(op, confirm=False)
+    check_os_security_upgrade(op, confirm=True)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    with pytest.raises(PolicyError, match="observer"):
+        check_os_security_upgrade(op, confirm=True)
 
 
 def test_validate_snapshot_name() -> None:

@@ -309,6 +309,58 @@ def test_journal_vacuum_scope_validation_and_readonly(env) -> None:
     assert r.returncode != 0 and "readonly" in r.stderr
 
 
+def test_os_updates_and_security_upgrade(env, tmp_path) -> None:
+    # Restrict PATH tail to essential coreutils/bash so host apt-get/needrestart don't leak in.
+    sys_tail = tmp_path / "sys_tail"
+    sys_tail.mkdir()
+    for core in ("bash", "basename", "cat", "head", "env", "tr"):
+        src = shutil.which(core)
+        if src:
+            (sys_tail / core).symlink_to(src)
+    tail = str(sys_tail)
+    for tool in ("apt-get",):
+        p = env["bin"] / tool
+        p.write_text(FAKE_BIN)
+        p.chmod(0o755)
+
+    r, log = call(env, "os-updates", path_tail=tail)
+    assert r.returncode == 0
+    assert "apt-get -s -q upgrade" in log
+    assert "needrestart not installed (skipped)" in r.stdout
+
+    nr = env["bin"] / "needrestart"
+    nr.write_text(FAKE_BIN)
+    nr.chmod(0o755)
+    r, log = call(env, "os-updates", path_tail=tail)
+    assert r.returncode == 0
+    assert "needrestart -b -r l" in log
+
+    r, _ = call(env, "os-updates extra", path_tail=tail)
+    assert r.returncode != 0 and "usage: os-updates" in r.stderr
+
+    r, _ = call(env, "os-security-upgrade", path_tail=tail)
+    assert r.returncode != 0 and "unattended-upgrade not available" in r.stderr
+
+    ua = env["bin"] / "unattended-upgrade"
+    ua.write_text(FAKE_BIN)
+    ua.chmod(0o755)
+    env["log"].write_text("")
+    r, log = call(env, "os-security-upgrade", path_tail=tail)
+    assert r.returncode == 0
+    assert "apt-get update -q" in log
+    assert "unattended-upgrade -v" in log
+    assert "needrestart -b -r l" in log
+
+    r, _ = call(env, "os-security-upgrade --dist-upgrade", path_tail=tail)
+    assert r.returncode != 0 and "usage: os-security-upgrade" in r.stderr
+
+    (env["conf"] / "mode").write_text("readonly\n")
+    r, _ = call(env, "os-updates", path_tail=tail)
+    assert r.returncode == 0
+    r, _ = call(env, "os-security-upgrade", path_tail=tail)
+    assert r.returncode != 0 and "readonly" in r.stderr
+
+
 def test_unit_restart(env) -> None:
     r, log = call(env, "unit-restart docker")
     assert r.returncode == 0 and "systemctl restart -- docker" in log

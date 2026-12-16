@@ -200,6 +200,68 @@ def test_journal_vacuum_tool_and_tiers(ssh) -> None:
         run(server.journal_vacuum("vault", vacuum_time="7d", confirm=True))
 
 
+def test_os_updates_and_security_upgrade_tools(ssh, monkeypatch, tmp_path) -> None:
+    run(server.os_updates("worker"))
+    assert ssh["calls"][-1][-1] == "os-updates"
+    run(server.os_updates("vault"))
+    assert ssh["calls"][-1][-1] == "os-updates"
+
+    timeouts: list[float | None] = []
+    orig_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(aw, *args, **kwargs):
+        timeouts.append(args[0] if args else kwargs.get("timeout"))
+        return await orig_wait_for(aw, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
+    run(server.os_security_upgrade("worker"))
+    assert ssh["calls"][-1][-1] == "os-security-upgrade"
+    assert timeouts[-1] == server._SSH_BUILD_TIMEOUT_S
+
+    with pytest.raises(PolicyError, match="confirm"):
+        run(server.os_security_upgrade("core"))
+    run(server.os_security_upgrade("core", confirm=True))
+    assert ssh["calls"][-1][-1] == "os-security-upgrade"
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.os_security_upgrade("vault", confirm=True))
+
+    # Snapshot gate when pve_host + pve_vmid are configured
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        """
+hosts:
+  pve-node:
+    ssh_host: pve-ssh
+    tier: operational
+    allowed_vmids: [101]
+  worker:
+    ssh_host: worker-ssh
+    tier: operational
+    pve_host: pve-node
+    pve_vmid: 101
+    snapshot_max_age_hours: 2
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg)
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo("America/Sao_Paulo")
+    now = datetime.now(tz)
+    stale_ts = (now - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    fresh_ts = (now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
+
+    ssh["proc"] = FakeProc(f" `-> agent-old     {stale_ts}    stale\n".encode())
+    with pytest.raises(PolicyError, match="recent 'agent-\\*' snapshot"):
+        run(server.os_security_upgrade("worker"))
+
+    ssh["proc"] = FakeProc(f" `-> agent-fresh   {fresh_ts}    fresh\n".encode())
+    run(server.os_security_upgrade("worker"))
+    assert ssh["calls"][-2][-1] == "pve-snapshot-list 101"
+    assert ssh["calls"][-1][-1] == "os-security-upgrade"
+
+
 def test_stack_apply_new_actions_down_gate_and_timeouts(ssh, monkeypatch) -> None:
     timeouts: list[float | None] = []
     orig_wait_for = asyncio.wait_for
@@ -254,7 +316,7 @@ def test_unit_restart(ssh) -> None:
 def test_annotations_and_instructions() -> None:
     tools = {t.name: t for t in run(server.mcp.list_tools())}
     read_only = (
-        "list_hosts", "host_vitals", "service_triage", "service_logs",
+        "list_hosts", "host_vitals", "os_updates", "service_triage", "service_logs",
         "unit_status", "stack_logs", "stack_plan", "stack_updates", "pve_status",
         "pve_template_list", "pve_snapshot_list", "pve_notes_get", "host_network",
     )
@@ -263,7 +325,7 @@ def test_annotations_and_instructions() -> None:
     for name in (
         "stack_apply", "stack_bootstrap", "stack_sync", "unit_restart", "pve_guest_action",
         "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "docker_prune",
-        "journal_vacuum", "self_update",
+        "journal_vacuum", "os_security_upgrade", "self_update",
     ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False

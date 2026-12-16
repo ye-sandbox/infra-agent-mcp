@@ -915,6 +915,50 @@ case "$subcmd" in
         "${j_cmd[@]}" 2>&1
         ;;
 
+    os-updates)
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: os-updates"
+        command -v apt-get >/dev/null 2>&1 || fail "apt-get not available"
+        # INVARIANT: read-only simulation only (-s); never modifies apt lists, dpkg state, or packages.
+        echo "[apt_upgrade_simulation]"
+        DEBIAN_FRONTEND=noninteractive apt-get -s -q upgrade 2>&1
+        echo "[reboot_required]"
+        if [[ -f /var/run/reboot-required ]]; then
+            cat /var/run/reboot-required
+            if [[ -f /var/run/reboot-required.pkgs ]]; then
+                head -n 50 /var/run/reboot-required.pkgs
+            fi
+        else
+            echo "no"
+        fi
+        echo "[needrestart]"
+        if command -v needrestart >/dev/null 2>&1; then
+            needrestart -b -r l 2>&1 || echo "needrestart exited with $?"
+        else
+            echo "needrestart not installed (skipped)"
+        fi
+        ;;
+
+    os-security-upgrade)
+        [[ ${#args[@]} -eq 1 ]] || fail "usage: os-security-upgrade"
+        require_writable
+        command -v apt-get >/dev/null 2>&1 || fail "apt-get not available"
+        command -v unattended-upgrade >/dev/null 2>&1 || fail "unattended-upgrade not available"
+        # INVARIANT: only apt-get update + unattended-upgrade (security-only policy) are invoked;
+        # no caller-supplied package names, dist-upgrade, or arbitrary apt flags are permitted.
+        DEBIAN_FRONTEND=noninteractive apt-get update -q 2>&1
+        DEBIAN_FRONTEND=noninteractive unattended-upgrade -v 2>&1
+        echo "[reboot_required]"
+        if [[ -f /var/run/reboot-required ]]; then
+            cat /var/run/reboot-required
+        else
+            echo "no"
+        fi
+        if command -v needrestart >/dev/null 2>&1; then
+            echo "[needrestart]"
+            needrestart -b -r l 2>&1 || true
+        fi
+        ;;
+
     stack-apply)
         require_writable
         [[ ${#args[@]} -eq 3 || ${#args[@]} -eq 4 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth]"
