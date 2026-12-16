@@ -136,6 +136,8 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `critical` | Allowed | Allowed on allowlisted targets with `confirm=True` |
 | `sensitive` | Allowed | Refused (read-only) |
 
+When a `confirm=True` gate blocks an unconfirmed mutation (`always_confirm`, `critical` tier, `supervised` mode, or outside `maintenance_windows`), `PolicyError` includes a machine-parseable `CHANGE_REQUEST: {...}` JSON line with `type`, `tool`, `host`, `tier`, `mode`, `target`, `action`, `reason`, `review_tool`, and `confirm_param`.
+
 ## Usage
 
 ### MCP Client Configuration

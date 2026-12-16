@@ -72,6 +72,7 @@ Tiers:
 - sensitive: read-only; all mutations are refused.
 Global mode (INFRA_AGENT_MODE): observer (read-only), supervised (always confirm=True),
 standard (default), autonomous (auto-registers bootstrapped stacks).
+When confirm=True is required, PolicyError includes a structured `CHANGE_REQUEST: {...}` JSON payload.
 Errors list the valid options; correct the call instead of retrying unchanged.
 """
 

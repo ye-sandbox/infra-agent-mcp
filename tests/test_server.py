@@ -1102,3 +1102,37 @@ hosts:
 
     run(server.pve_guest_action("pve-node", 101, "reboot", confirm=True))
     assert ssh["calls"][-1][-1] == "pve-guest 101 reboot"
+
+
+def test_server_confirm_gate_emits_change_request_and_audits_denied(
+    ssh, monkeypatch, tmp_path
+) -> None:
+    import json
+
+    audit_path = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", str(audit_path))
+
+    with pytest.raises(PolicyError) as exc_info:
+        run(server.stack_apply("core", "mon", "restart", confirm=False))
+    lines = [
+        line for line in str(exc_info.value).splitlines() if line.startswith("CHANGE_REQUEST: ")
+    ]
+    assert len(lines) == 1
+    payload = json.loads(lines[0].removeprefix("CHANGE_REQUEST: "))
+    assert payload == {
+        "type": "CHANGE_REQUEST",
+        "tool": "stack_apply",
+        "host": "core",
+        "tier": "critical",
+        "mode": "standard",
+        "target": "mon",
+        "action": "restart",
+        "reason": "critical_tier",
+        "review_tool": "stack_plan",
+        "confirm_param": "confirm=True",
+    }
+
+    events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert events[-1]["tool"] == "stack_apply"
+    assert events[-1]["host"] == "core"
+    assert events[-1]["status"] == "denied"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -16,6 +17,12 @@ import yaml
 
 Tier = Literal["operational", "critical", "sensitive"]
 OperationMode = Literal["observer", "supervised", "standard", "autonomous"]
+ConfirmationReason = Literal[
+    "always_confirm",
+    "critical_tier",
+    "supervised_mode",
+    "outside_maintenance_window",
+]
 _VALID_OPERATION_MODES = ("observer", "supervised", "standard", "autonomous")
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
@@ -101,37 +108,84 @@ def _check_writable(host: HostConfig, action_label: str) -> OperationMode:
     return mode
 
 
+def build_change_request(
+    *,
+    tool: str,
+    host: HostConfig,
+    mode: OperationMode,
+    target: str,
+    action: str,
+    reason: ConfirmationReason,
+    review_tool: str | None = None,
+) -> dict[str, str | None]:
+    """Build a deterministic structured CHANGE_REQUEST confirmation payload."""
+    return {
+        "type": "CHANGE_REQUEST",
+        "tool": tool,
+        "host": host.name,
+        "tier": host.tier,
+        "mode": mode,
+        "target": target,
+        "action": action,
+        "reason": reason,
+        "review_tool": review_tool,
+        "confirm_param": "confirm=True",
+    }
+
+
+def format_change_request(message: str, payload: dict[str, str | None]) -> str:
+    """Format a human-readable confirmation error with a machine-parseable CHANGE_REQUEST line."""
+    return f"{message}\nCHANGE_REQUEST: {json.dumps(payload, sort_keys=True)}"
+
+
 def _require_confirm(
     host: HostConfig,
     mode: OperationMode,
     action_label: str,
     confirm: bool,
     *,
+    tool: str,
+    target: str,
+    action: str,
     always_confirm: bool = False,
+    review_tool: str | None = None,
     review_hint: str = "",
 ) -> None:
     """Enforce confirmation rules for critical hosts, supervised mode, and high-risk actions."""
     if confirm:
         return
+    reason: ConfirmationReason
     if always_confirm:
-        raise PolicyError(
-            f"{action_label} on tier '{host.tier}' host '{host.name}' requires confirm=True{review_hint}."
-        )
-    if host.tier == "critical":
-        raise PolicyError(
-            f"Host '{host.name}' is tier 'critical': pass confirm=True{review_hint}."
-        )
-    if mode == "supervised":
-        raise PolicyError(
+        reason = "always_confirm"
+        msg = f"{action_label} on tier '{host.tier}' host '{host.name}' requires confirm=True{review_hint}."
+    elif host.tier == "critical":
+        reason = "critical_tier"
+        msg = f"Host '{host.name}' is tier 'critical': pass confirm=True{review_hint}."
+    elif mode == "supervised":
+        reason = "supervised_mode"
+        msg = (
             f"Operation mode 'supervised' requires confirm=True on tier '{host.tier}' "
             f"host '{host.name}'{review_hint}."
         )
-    if not is_in_maintenance_window(host):
+    elif not is_in_maintenance_window(host):
+        reason = "outside_maintenance_window"
         windows = ", ".join(host.maintenance_windows)
-        raise PolicyError(
+        msg = (
             f"{action_label} on host '{host.name}' is outside maintenance_windows "
             f"({windows} {host.timezone}): pass confirm=True{review_hint}."
         )
+    else:
+        return
+    payload = build_change_request(
+        tool=tool,
+        host=host,
+        mode=mode,
+        target=target,
+        action=action,
+        reason=reason,
+        review_tool=review_tool,
+    )
+    raise PolicyError(format_change_request(msg, payload))
 
 
 @dataclass(frozen=True)
@@ -625,7 +679,11 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
         mode,
         "Stack action 'down'" if action == "down" else f"Stack action '{action}'",
         confirm,
+        tool="stack_apply",
+        target=stack,
+        action=action,
         always_confirm=(action == "down"),
+        review_tool="stack_plan",
         review_hint=" after running stack_plan",
     )
 
@@ -672,7 +730,15 @@ def check_stack_bootstrap(
             raise PolicyError(
                 "compose_yaml appears to contain secrets or credentials; use .env on the host instead."
             )
-    _require_confirm(host, mode, f"Bootstrap stack '{stack}'", confirm)
+    _require_confirm(
+        host,
+        mode,
+        f"Bootstrap stack '{stack}'",
+        confirm,
+        tool="stack_bootstrap",
+        target=stack,
+        action=source,
+    )
 
 
 def check_stack_sync(
@@ -703,6 +769,10 @@ def check_stack_sync(
         mode,
         f"Stack sync '{stack}'",
         confirm,
+        tool="stack_sync",
+        target=stack,
+        action="sync",
+        review_tool="stack_plan",
         review_hint=" after running stack_plan",
     )
     return effective_repo
@@ -722,6 +792,10 @@ def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
         mode,
         f"Unit restart '{unit}'",
         confirm,
+        tool="unit_restart",
+        target=unit,
+        action="restart",
+        review_tool="service_logs",
         review_hint=" after reviewing service_logs",
     )
 
@@ -734,6 +808,10 @@ def check_docker_prune(host: HostConfig, confirm: bool) -> None:
         mode,
         "Docker prune",
         confirm,
+        tool="docker_prune",
+        target=host.name,
+        action="prune",
+        review_tool="host_vitals",
         review_hint=" after reviewing host_vitals",
     )
 
@@ -755,7 +833,11 @@ def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bo
         mode,
         f"Guest action '{action}'",
         confirm,
+        tool="pve_guest_action",
+        target=str(vmid),
+        action=action,
         always_confirm=(action != "start"),
+        review_tool="pve_status",
         review_hint=" after reviewing pve_status",
     )
 
@@ -795,7 +877,11 @@ def check_pve_snapshot_action(
         mode,
         f"Snapshot action '{action}'",
         confirm,
+        tool="pve_snapshot_action",
+        target=f"{vmid}:{name}",
+        action=action,
         always_confirm=(action != "create"),
+        review_tool="pve_snapshot_list",
         review_hint=" after reviewing pve_snapshot_list",
     )
 
@@ -827,6 +913,10 @@ def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) 
         mode,
         "VM notes update",
         confirm,
+        tool="pve_notes_set",
+        target=str(vmid),
+        action="notes_set",
+        review_tool="pve_notes_get",
         review_hint=" after reviewing pve_notes_get",
     )
 
@@ -836,7 +926,16 @@ def check_self_update(host: HostConfig, confirm: bool) -> None:
     mode = _check_writable(host, "self-update")
     # INVARIANT: replacing the ForceCommand dispatcher binary is a control-plane mutation;
     # require explicit confirm=True on every writable tier.
-    _require_confirm(host, mode, "self_update", confirm, always_confirm=True)
+    _require_confirm(
+        host,
+        mode,
+        "self_update",
+        confirm,
+        tool="self_update",
+        target=host.name,
+        action="self_update",
+        always_confirm=True,
+    )
 
 
 def validate_env_content(content: str) -> list[str]:
@@ -884,7 +983,15 @@ def check_stack_env_set(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
     keys = validate_env_content(env_content)
-    _require_confirm(host, mode, f"Stack .env update for '{stack}'", confirm)
+    _require_confirm(
+        host,
+        mode,
+        f"Stack .env update for '{stack}'",
+        confirm,
+        tool="stack_env_set",
+        target=stack,
+        action="env_set",
+    )
     return keys
 
 

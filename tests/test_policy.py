@@ -947,6 +947,138 @@ def test_parse_pve_snapshots_and_recent_agent_snapshot() -> None:
     recent = latest_recent_agent_snapshot(snaps, max_age_hours=2.0, now=now)
     assert recent is not None
     assert recent.name == "agent-20261214-fresh"
-
     assert latest_recent_agent_snapshot(snaps, max_age_hours=0.5, now=now) is None
     assert latest_recent_agent_snapshot([snaps[0], snaps[3]], max_age_hours=24.0, now=now) is None
+
+
+def _extract_change_request(err: PolicyError) -> dict[str, object]:
+    import json
+
+    for line in str(err).splitlines():
+        if line.startswith("CHANGE_REQUEST: "):
+            return json.loads(line.removeprefix("CHANGE_REQUEST: "))
+    raise AssertionError(f"Missing CHANGE_REQUEST line in: {err}")
+
+
+def test_change_request_payload_reasons_and_all_mutating_checks(monkeypatch) -> None:
+    from infra_agent_mcp.policy import check_stack_env_set
+
+    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
+    op = HostConfig(
+        name="worker",
+        ssh_host="worker",
+        tier="operational",
+        allowed_stacks=("app",),
+        allowed_stack_roots=("apps",),
+        allowed_repo_prefixes=("https://github.com/org/",),
+        stack_repos={"app": "https://github.com/org/app.git"},
+        restart_units=("caddy",),
+        allowed_vmids=(101,),
+    )
+    crit = HostConfig(
+        name="core",
+        ssh_host="core",
+        tier="critical",
+        allowed_stacks=("mon",),
+        allowed_stack_roots=("apps",),
+        allowed_repo_prefixes=("https://github.com/org/",),
+        stack_repos={"mon": "https://github.com/org/mon.git"},
+        restart_units=("vector",),
+        allowed_vmids=(102,),
+    )
+
+    # 1. always_confirm
+    with pytest.raises(PolicyError) as exc_info:
+        check_stack_apply(op, "app", "down", confirm=False)
+    assert _extract_change_request(exc_info.value) == {
+        "type": "CHANGE_REQUEST",
+        "tool": "stack_apply",
+        "host": "worker",
+        "tier": "operational",
+        "mode": "standard",
+        "target": "app",
+        "action": "down",
+        "reason": "always_confirm",
+        "review_tool": "stack_plan",
+        "confirm_param": "confirm=True",
+    }
+
+    # 2. critical_tier
+    with pytest.raises(PolicyError) as exc_info:
+        check_stack_apply(crit, "mon", "restart", confirm=False)
+    assert _extract_change_request(exc_info.value)["reason"] == "critical_tier"
+
+    # 3. supervised_mode
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError) as exc_info:
+        check_stack_apply(op, "app", "restart", confirm=False)
+    payload = _extract_change_request(exc_info.value)
+    assert payload["reason"] == "supervised_mode"
+    assert payload["mode"] == "supervised"
+    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
+
+    # 4. outside_maintenance_window
+    windowed = HostConfig(
+        name="win",
+        ssh_host="win",
+        tier="operational",
+        allowed_stacks=("app",),
+        maintenance_windows=("02:00-04:00",),
+    )
+    monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: False)
+    with pytest.raises(PolicyError) as exc_info:
+        check_stack_apply(windowed, "app", "up", confirm=False)
+    assert _extract_change_request(exc_info.value)["reason"] == "outside_maintenance_window"
+
+    # Verify all remaining mutating check_* functions emit expected tool/target/action/review_tool
+    cases = [
+        (
+            lambda: check_stack_bootstrap(
+                crit, "apps", "newapp", "compose", compose_yaml="services: {}", confirm=False
+            ),
+            {"tool": "stack_bootstrap", "target": "newapp", "action": "compose", "review_tool": None},
+        ),
+        (
+            lambda: check_stack_sync(crit, "mon", confirm=False),
+            {"tool": "stack_sync", "target": "mon", "action": "sync", "review_tool": "stack_plan"},
+        ),
+        (
+            lambda: check_stack_env_set(crit, "mon", "FOO=bar\n", confirm=False),
+            {"tool": "stack_env_set", "target": "mon", "action": "env_set", "review_tool": None},
+        ),
+        (
+            lambda: check_unit_restart(crit, "vector", confirm=False),
+            {"tool": "unit_restart", "target": "vector", "action": "restart", "review_tool": "service_logs"},
+        ),
+        (
+            lambda: check_docker_prune(crit, confirm=False),
+            {"tool": "docker_prune", "target": "core", "action": "prune", "review_tool": "host_vitals"},
+        ),
+        (
+            lambda: check_pve_guest_action(op, 101, "stop", confirm=False),
+            {"tool": "pve_guest_action", "target": "101", "action": "stop", "review_tool": "pve_status"},
+        ),
+        (
+            lambda: check_pve_snapshot_action(op, 101, "rollback", "agent-pre", confirm=False),
+            {
+                "tool": "pve_snapshot_action",
+                "target": "101:agent-pre",
+                "action": "rollback",
+                "review_tool": "pve_snapshot_list",
+            },
+        ),
+        (
+            lambda: check_pve_notes_set(crit, 102, "ok", confirm=False),
+            {"tool": "pve_notes_set", "target": "102", "action": "notes_set", "review_tool": "pve_notes_get"},
+        ),
+        (
+            lambda: check_self_update(op, confirm=False),
+            {"tool": "self_update", "target": "worker", "action": "self_update", "review_tool": None},
+        ),
+    ]
+    for fn, expected in cases:
+        with pytest.raises(PolicyError) as exc_info:
+            fn()
+        actual = _extract_change_request(exc_info.value)
+        for key, val in expected.items():
+            assert actual[key] == val
