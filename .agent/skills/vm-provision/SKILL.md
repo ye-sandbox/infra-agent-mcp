@@ -31,6 +31,7 @@ Translate the user's request into a `vms` entry in `iac/proxmox/terraform.tfvars
 | Multi-service / build-heavy Docker host | `docker` | `4` / `8192` / `80` | `2048` | `[80, 443]` |
 | Dedicated database / stateful service | `db` | `2–4` / `4096–8192` / `60+` | `0–2048` | `[5432]` / `[3306]` (prefer private VLAN) |
 | General Linux utility / bastion / runner | `base` | `2` / `2048–4096` / `30` | `1024` | `[]` (`22/tcp` always allowed when `ufw_enabled=true`) |
+| Local AI inference LXC (4B models via Ollama) | `ai` (`lxcs`) | `4–6` / `6144` / `32` | `2048` | `[11434]` (restrict to internal LAN / `hydra-llm-router`) |
 
 - Keep `ufw_enabled = true` unless the host sits behind a strict external firewall and the user explicitly asks to disable host-level `ufw`.
 - Add `extra_packages` only when the workload explicitly needs host-level packages (e.g., `["postgresql-client", "jq"]`).

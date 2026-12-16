@@ -44,3 +44,32 @@ vms = {
     tags              = ["docker", "operational"]
   }
 }
+
+lxc_templates = {
+  debian-12 = {
+    url       = "http://download.proxmox.com/images/system/debian-12-standard_12.12-1_amd64.tar.zst"
+    file_name = "debian-12-standard_12.12-1_amd64.tar.zst"
+    os_type   = "debian"
+  }
+}
+
+lxcs = {
+  ai-ollama = {
+    vmid             = 302
+    hostname         = "ai-ollama"
+    lxc_template_key = "debian-12"
+    profile          = "ai"
+    cores            = 4
+    memory_mb        = 6144
+    swap_mb          = 2048
+    disk_gb          = 32
+    ip_cidr          = "192.0.2.32/24"
+    gateway          = "192.0.2.1"
+    nameservers      = ["1.1.1.1", "9.9.9.9"]
+    tags             = ["ai", "ollama", "operational"]
+    # Optional iGPU/GPU passthrough:
+    # device_passthrough = [
+    #   { path = "/dev/dri/renderD128", uid = 0, gid = 44, mode = "0660" }
+    # ]
+  }
+}

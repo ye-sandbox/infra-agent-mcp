@@ -1,6 +1,6 @@
 # Proxmox VE Provisioning (`iac/proxmox`)
 
-OpenTofu (`>= 1.7`) configuration using [`bpg/proxmox`](https://registry.terraform.io/providers/bpg/proxmox/latest/docs) to manage Proxmox cloud-init base templates and Docker host VMs ready for onboarding into `infra-agent-mcp`.
+OpenTofu (`>= 1.7`) configuration using [`bpg/proxmox`](https://registry.terraform.io/providers/bpg/proxmox/latest/docs) to manage Proxmox cloud-init base templates, Docker host VMs, and LXC containers (including an `ai` profile for local Ollama inference) ready for onboarding into `infra-agent-mcp`.
 
 ## Safety & Conventions
 
@@ -45,3 +45,15 @@ deploy/install-remote.sh ops@<vm-ip> --roots roots.conf --setup-user ~/path/to/m
 ```
 
 Then add the host to `hosts.yaml` (and its VMID to the Proxmox node's `allowed_vmids` + `/etc/infra-agent-ctl/vmids.conf` if needed) and follow the [`vm-provision`](../../.agent/skills/vm-provision/SKILL.md) / [`vm-onboarding`](../../.agent/skills/vm-onboarding/SKILL.md) workflows to generate `profiles/<vm>.md` and sync Proxmox notes via `pve_notes_set`.
+
+## LXC Containers (`lxcs.tf`)
+
+LXC containers (`var.lxcs`) do not use cloud-init. After `tofu apply`, bootstrap the container OS (`ai`, `docker`, or `base` profile) with [`scripts/setup-lxc.sh`](scripts/setup-lxc.sh) before running `deploy/install-remote.sh`:
+
+```bash
+# Example: configure an AI/Ollama LXC and pull qwen3:4b (restricting port 11434 to your LAN/router CIDR)
+ssh -T root@<lxc-ip> 'bash -s -- --profile ai --allow-from 192.0.2.0/24 --pull qwen3:4b' < iac/proxmox/scripts/setup-lxc.sh
+
+# Then install infra-agent-ctl (use allowed_units: [ollama, ssh] in hosts.yaml for the ai profile):
+deploy/install-remote.sh ops@<lxc-ip> --setup-user ~/path/to/mcp-agent.pub
+```

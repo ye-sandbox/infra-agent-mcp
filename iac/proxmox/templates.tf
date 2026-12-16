@@ -9,6 +9,17 @@ resource "proxmox_virtual_environment_download_file" "cloud_image" {
   overwrite    = false
 }
 
+resource "proxmox_virtual_environment_download_file" "lxc_template" {
+  for_each = var.lxc_templates
+
+  content_type = "vztmpl"
+  datastore_id = var.image_datastore_id
+  node_name    = var.proxmox_node
+  url          = each.value.url
+  file_name    = each.value.file_name
+  overwrite    = false
+}
+
 resource "proxmox_virtual_environment_vm" "template" {
   for_each = var.templates
 
