@@ -7,10 +7,10 @@
 
 ## Active Task
 
-### [21.3] Standardize structured `CHANGE_REQUEST` confirmation payload for `confirm=True` gates in `policy.py` and `server.py`
-- [ ] Design and implement structured `CHANGE_REQUEST` confirmation payload in `src/infra_agent_mcp/policy.py` and `src/infra_agent_mcp/server.py`
-- [ ] Add unit tests in `tests/test_policy.py` and `tests/test_server.py`, and update `README.md` if needed
-- [ ] Run `uv run pytest`, `uv run ruff check src tests`, and `git diff --check`
+### [22.1] Add `pve_snapshot_gc` (`agent-*` retention GC) in `remote/infra-agent-ctl` and `server.py`
+- [ ] Implement `pve-snapshot-gc` in `remote/infra-agent-ctl` and `check_pve_snapshot_gc` / `pve_snapshot_gc` in `policy.py` and `server.py`
+- [ ] Add unit tests in `tests/test_remote_ctl.py`, `tests/test_policy.py`, and `tests/test_server.py`, and update `README.md` / `.agent/NOTES.md`
+- [ ] Run `uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh`, and `git diff --check`
 
 ---
 
@@ -18,6 +18,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [21.3] | Standardize structured `CHANGE_REQUEST` confirmation payload for `confirm=True` gates | `5aa63e2` | 2026-12-15 |
 | [21.2] | Enforce snapshot-before-mutate prerequisite (`pve_host` / `pve_vmid` / `snapshot_max_age_hours`) | `ef22a0d` | 2026-12-14 |
 | [21.1] | Add configurable `maintenance_windows` policy (`America/Sao_Paulo` default) | `7d31d77` | 2026-12-14 |
 | [20.1] | Add OpenTofu workload profiles (`docker`/`db`/`base`, UFW, swap) and `vm-provision` skill | `f2d89dc` | 2026-12-13 |
@@ -34,11 +35,10 @@
 
 ## Backlog (Upcoming, in priority order)
 
-1. `[22.1]` Add `pve_snapshot_gc` (`agent-*` retention GC) in `remote/infra-agent-ctl` and `server.py`
-3. `[22.2]` Add `stack_rollback` (`.infra-agent-prev` state capture & restore) in `remote/infra-agent-ctl` and `server.py`
-4. `[22.3]` Add transactional rollout smoke check (`verify=True` with auto-rollback) in `server.py`
-5. `[23.1]` Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py`
-6. `[23.2]` Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` (with snapshot gate & `vm-safe-ops` update)
+1. `[22.2]` Add `stack_rollback` (`.infra-agent-prev` state capture & restore) in `remote/infra-agent-ctl` and `server.py`
+2. `[22.3]` Add transactional rollout smoke check (`verify=True` with auto-rollback) in `server.py`
+3. `[23.1]` Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py`
+4. `[23.2]` Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` (with snapshot gate & `vm-safe-ops` update)
 
 ---
 
