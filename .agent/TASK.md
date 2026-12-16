@@ -7,11 +7,11 @@
 
 ## Active Task
 
-### [23.1] Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py`
-- [ ] Add `journal-vacuum` subcommand in `remote/infra-agent-ctl` with bounded retention validation (`--vacuum-time` / `--vacuum-size`) and `require_writable`
-- [ ] Add `journal_vacuum` policy check in `src/infra_agent_mcp/policy.py` and MCP tool in `src/infra_agent_mcp/server.py`
-- [ ] Add unit tests in `tests/test_policy.py`, `tests/test_remote_ctl.py`, and `tests/test_server.py`; update `README.md` and `.agent/NOTES.md`
-- [ ] Run `uv run pytest`, `uv run ruff check src tests`, `bash -n remote/infra-agent-ctl deploy/install-remote.sh`, and `git diff --check`
+### [23.2] Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py`
+- [ ] Add `os-updates` (read-only `apt-get -s` / `needrestart` summary) and `os-security-upgrade` (`require_writable`, unattended/security-only upgrade) in `remote/infra-agent-ctl`
+- [ ] Add `os_updates` and `os_security_upgrade` policy checks in `src/infra_agent_mcp/policy.py` and MCP tools in `src/infra_agent_mcp/server.py` (with snapshot gate)
+- [ ] Update `.agent/skills/vm-safe-ops/SKILL.md`, `README.md`, and `.agent/NOTES.md`
+- [ ] Add unit tests in `tests/test_policy.py`, `tests/test_remote_ctl.py`, and `tests/test_server.py` and run full validation suite
 
 ---
 
@@ -19,6 +19,7 @@
 
 | Task | Title | Commit(s) | Date |
 |---|---|---|---|
+| [23.1] | Add scoped `journal_vacuum` command/tool in `remote/infra-agent-ctl` and `server.py` | `23dc86c` | 2026-12-15 |
 | [22.3] | Add transactional rollout smoke check (`verify=True` with auto-rollback) in `server.py` | `cbccdd1` | 2026-12-15 |
 | [22.2] | Add `stack_rollback` (`.infra-agent-prev` state capture & restore) in `remote/infra-agent-ctl` and `server.py` | `3b90772` | 2026-12-15 |
 | [22.1] | Add `pve_snapshot_gc` (`agent-*` retention GC) in `remote/infra-agent-ctl` and `server.py` | `854d347` | 2026-12-15 |
@@ -39,7 +40,7 @@
 
 ## Backlog (Upcoming, in priority order)
 
-1. `[23.2]` Add scoped `os_updates` and `os_security_upgrade` in `remote/infra-agent-ctl` and `server.py` (with snapshot gate & `vm-safe-ops` update)
+*(empty)*
 
 ---
 
