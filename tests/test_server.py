@@ -143,9 +143,9 @@ def test_service_logs_policies(ssh) -> None:
     assert ssh["calls"][-1][-1] == "journal docker 5"
     with pytest.raises(PolicyError, match="allowed_units"):
         run(server.service_logs("worker", "ssh", "journal"))
-    # fail-closed: no allowed_units configured
-    with pytest.raises(PolicyError, match="none configured"):
-        run(server.service_logs("core", "docker", "journal"))
+    # Empty allowed_units permits any valid unit in facilitator mode
+    run(server.service_logs("core", "docker", "journal"))
+    assert ssh["calls"][-1][-1] == "journal docker 50"
     with pytest.raises(PolicyError):
         run(server.service_logs("worker", "--follow", "docker"))
 
@@ -162,9 +162,8 @@ def test_stack_logs_and_plan(ssh) -> None:
 def test_stack_apply_tiers(ssh) -> None:
     run(server.stack_apply("worker", "app", "up"))
     assert ssh["calls"][-1][-1] == "stack-apply app up"
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.stack_apply("core", "mon", "restart"))
-    run(server.stack_apply("core", "mon", "restart", confirm=True))
+    run(server.stack_apply("core", "mon", "restart"))
+    assert ssh["calls"][-1][-1] == "stack-apply mon restart"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.stack_apply("vault", "vw", "restart", confirm=True))
 
@@ -174,9 +173,8 @@ def test_stack_apply_pull_up_and_docker_prune(ssh) -> None:
     assert ssh["calls"][-1][-1] == "stack-apply app pull-up"
     run(server.docker_prune("worker"))
     assert ssh["calls"][-1][-1] == "docker-prune"
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.docker_prune("core"))
-    run(server.docker_prune("core", confirm=True))
+    run(server.docker_prune("core"))
+    assert ssh["calls"][-1][-1] == "docker-prune"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.docker_prune("vault", confirm=True))
 
@@ -192,9 +190,7 @@ def test_journal_vacuum_tool_and_tiers(ssh) -> None:
         run(server.journal_vacuum("worker"))
     with pytest.raises(PolicyError, match="Invalid vacuum_time"):
         run(server.journal_vacuum("worker", vacuum_time="1s"))
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.journal_vacuum("core", vacuum_time="7d"))
-    run(server.journal_vacuum("core", vacuum_time="7d", confirm=True))
+    run(server.journal_vacuum("core", vacuum_time="7d"))
     assert ssh["calls"][-1][-1] == "journal-vacuum time=7d"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.journal_vacuum("vault", vacuum_time="7d", confirm=True))
@@ -218,9 +214,7 @@ def test_os_updates_and_security_upgrade_tools(ssh, monkeypatch, tmp_path) -> No
     assert ssh["calls"][-1][-1] == "os-security-upgrade"
     assert timeouts[-1] == server._SSH_BUILD_TIMEOUT_S
 
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.os_security_upgrade("core"))
-    run(server.os_security_upgrade("core", confirm=True))
+    run(server.os_security_upgrade("core"))
     assert ssh["calls"][-1][-1] == "os-security-upgrade"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.os_security_upgrade("vault", confirm=True))
@@ -252,6 +246,7 @@ hosts:
     stale_ts = (now - timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
     fresh_ts = (now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S")
 
+    monkeypatch.setenv("INFRA_AGENT_REQUIRE_SNAPSHOT", "1")
     ssh["proc"] = FakeProc(f" `-> agent-old     {stale_ts}    stale\n".encode())
     with pytest.raises(PolicyError, match="recent 'agent-\\*' snapshot"):
         run(server.os_security_upgrade("worker"))
@@ -280,15 +275,11 @@ def test_stack_apply_new_actions_down_gate_and_timeouts(ssh, monkeypatch) -> Non
     run(server.stack_apply("worker", "app", "up"))
     assert timeouts[-1] == 60
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.stack_apply("worker", "app", "down"))
-    run(server.stack_apply("worker", "app", "down", confirm=True))
+    run(server.stack_apply("worker", "app", "down"))
     assert ssh["calls"][-1][-1] == "stack-apply app down"
     assert timeouts[-1] == 60
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.stack_apply("core", "mon", "deploy"))
-    run(server.stack_apply("core", "mon", "deploy", confirm=True))
+    run(server.stack_apply("core", "mon", "deploy"))
     assert ssh["calls"][-1][-1] == "stack-apply mon deploy"
     assert timeouts[-1] == 180
 
@@ -307,8 +298,8 @@ def test_run_remote_explicit_timeout_override(ssh) -> None:
 def test_unit_restart(ssh) -> None:
     run(server.unit_restart("worker", "docker"))
     assert ssh["calls"][-1][-1] == "unit-restart docker"
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.unit_restart("core", "docker"))
+    run(server.unit_restart("core", "docker"))
+    assert ssh["calls"][-1][-1] == "unit-restart docker"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.unit_restart("vault", "vector", confirm=True))
 
@@ -398,8 +389,8 @@ def test_pve_template_list_command_validation_and_redaction(ssh) -> None:
 def test_pve_guest_action_policy_and_command(ssh) -> None:
     run(server.pve_guest_action("worker", 101, "start"))
     assert ssh["calls"][-1][-1] == "pve-guest 101 start"
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.pve_guest_action("worker", 101, "stop"))
+    run(server.pve_guest_action("worker", 101, "stop"))
+    assert ssh["calls"][-1][-1] == "pve-guest 101 stop"
     with pytest.raises(PolicyError, match="allowed_vmids"):
         run(server.pve_guest_action("worker", 102, "start", confirm=True))
     with pytest.raises(PolicyError, match="sensitive"):
@@ -421,13 +412,9 @@ def test_pve_snapshot_action_policy_and_command(ssh) -> None:
     assert ssh["calls"][-1][-1] == "pve-snapshot 101 create agent-20261202-patch"
     with pytest.raises(PolicyError, match="agent-"):
         run(server.pve_snapshot_action("worker", 101, "create", "manual-snap", confirm=True))
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.pve_snapshot_action("worker", 101, "rollback", "manual-snap"))
-    run(server.pve_snapshot_action("worker", 101, "rollback", "manual-snap", confirm=True))
+    run(server.pve_snapshot_action("worker", 101, "rollback", "manual-snap"))
     assert ssh["calls"][-1][-1] == "pve-snapshot 101 rollback manual-snap"
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.pve_snapshot_action("worker", 101, "delete", "agent-20261202-patch"))
-    run(server.pve_snapshot_action("worker", 101, "delete", "agent-20261202-patch", confirm=True))
+    run(server.pve_snapshot_action("worker", 101, "delete", "agent-20261202-patch"))
     assert ssh["calls"][-1][-1] == "pve-snapshot 101 delete agent-20261202-patch"
     with pytest.raises(PolicyError, match="agent-"):
         run(server.pve_snapshot_action("worker", 101, "delete", "manual-snap", confirm=True))
@@ -438,9 +425,7 @@ def test_pve_snapshot_action_policy_and_command(ssh) -> None:
 
 
 def test_pve_snapshot_gc_policy_and_command(ssh) -> None:
-    with pytest.raises(PolicyError, match="confirm"):
-        run(server.pve_snapshot_gc("worker", 101, keep=2))
-    run(server.pve_snapshot_gc("worker", 101, keep=2, confirm=True))
+    run(server.pve_snapshot_gc("worker", 101, keep=2))
     assert ssh["calls"][-1][-1] == "pve-snapshot-gc 101 2"
     with pytest.raises(PolicyError, match="Invalid keep count"):
         run(server.pve_snapshot_gc("worker", 101, keep=0, confirm=True))
@@ -512,12 +497,6 @@ def test_stack_bootstrap_git_and_compose(ssh, monkeypatch) -> None:
     assert timeouts[-1] == 180
 
     before = len(ssh["calls"])
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(
-            server.stack_bootstrap(
-                "core", "apps", "myapp2", "compose", compose_yaml=compose_yaml, confirm=False
-            )
-        )
     with pytest.raises(PolicyError, match="sensitive"):
         run(
             server.stack_bootstrap(
@@ -551,15 +530,15 @@ def test_stack_updates_offline_registry_and_policy(ssh, monkeypatch, tmp_path) -
     run(server.stack_updates("vault"))
     assert ssh["calls"][-1][-1] == "stack-updates offline vw"
 
-    # Empty allowed_stacks fails closed without invoking SSH.
+    # Empty allowed_stacks auto-discovers stacks on the remote host.
     cfg_empty = tmp_path / "hosts_empty.yaml"
     cfg_empty.write_text("hosts:\n  empty:\n    ssh_host: empty-ssh\n    tier: operational\n")
     monkeypatch.setattr(server, "_DEFAULT_CONFIG", cfg_empty)
-    before = len(ssh["calls"])
-    with pytest.raises(PolicyError, match="No allowed_stacks"):
-        run(server.stack_updates("empty"))
+    run(server.stack_updates("empty"))
+    assert ssh["calls"][-1][-1] == "stack-updates offline"
 
     # Invalid stack identifier in allowed_stacks fails closed.
+    before = len(ssh["calls"])
     cfg_bad = tmp_path / "hosts_bad.yaml"
     cfg_bad.write_text(
         "hosts:\n  bad:\n    ssh_host: bad-ssh\n    tier: operational\n    allowed_stacks: ['-bad']\n"
@@ -571,14 +550,10 @@ def test_stack_updates_offline_registry_and_policy(ssh, monkeypatch, tmp_path) -
 
 
 def test_self_update(ssh) -> None:
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.self_update("worker"))
-    run(server.self_update("worker", confirm=True))
+    run(server.self_update("worker"))
     assert ssh["calls"][-1][-1] == "self-update"
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.self_update("core"))
-    run(server.self_update("core", confirm=True))
+    run(server.self_update("core"))
     assert ssh["calls"][-1][-1] == "self-update"
 
     with pytest.raises(PolicyError, match="sensitive"):
@@ -705,9 +680,7 @@ def test_stack_bootstrap_bundle_and_stack_sync(ssh, monkeypatch) -> None:
     # Policy checks fail before building bundle or calling SSH.
     before_bundles = len(bundle_calls)
     before_ssh = len(ssh["calls"])
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.stack_sync("core", "mon", confirm=False))
-    run(server.stack_sync("core", "mon", confirm=True))
+    run(server.stack_sync("core", "mon", confirm=False))
     assert ssh["calls"][-1][-1] == "stack-sync mon main build"
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.stack_sync("vault", "vw", confirm=True))
@@ -848,9 +821,10 @@ def test_stack_env_set_blind_pipes_and_never_returns_secrets(ssh, tmp_path) -> N
     assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
     assert ssh["proc"].stdin_received == env_file.read_bytes()
 
+    out_core = run(server.stack_env_set("core", "mon", str(env_file), confirm=False))
+    assert out_core == "API_TOKEN=[SET]\nDB_HOST=[SET]"
+
     before = len(ssh["calls"])
-    with pytest.raises(PolicyError, match="confirm=True"):
-        run(server.stack_env_set("core", "mon", str(env_file), confirm=False))
     with pytest.raises(PolicyError, match="not found"):
         run(server.stack_env_set("worker", "app", str(tmp_path / "missing.env")))
     assert len(ssh["calls"]) == before
@@ -1030,6 +1004,8 @@ hosts:
         ssh["calls"].append(list(cmd))
         ssh["stdin_modes"].append(kwargs.get("stdin"))
         target = cmd[-2]
+        if target == "pve-ssh":
+            return FakeProc(b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n")
         if target == "worker-ssh":
             return FakeProc(b"STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\napp\t2/2\tsynced\tin-sync\tok\n")
         if target == "core-ssh":
@@ -1043,13 +1019,13 @@ hosts:
     out = run(server.fleet_updates())
     assert out == (
         "HOST\tSTACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n"
+        "pve\t-\t-\t-\t-\tempty\n"
         "worker\tapp\t2/2\tsynced\tin-sync\tok\n"
         "core\tmon\t1/2\tbehind(aa->bb)\tin-sync\tdegraded"
     )
-    assert all(call[-2] != "pve-ssh" for call in ssh["calls"])
 
     out_with_pve = run(server.fleet_updates(hosts=["pve", "worker"]))
-    assert "pve\t-\t-\t-\t-\tno-stacks" in out_with_pve
+    assert "pve\t-\t-\t-\t-\tempty" in out_with_pve
     assert "worker\tapp\t2/2\tsynced\tin-sync\tok" in out_with_pve
 
 
@@ -1126,6 +1102,8 @@ hosts:
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
+    monkeypatch.setenv("INFRA_AGENT_REQUIRE_SNAPSHOT", "1")
+
     # Non-gated action succeeds without querying PVE snapshots.
     run(server.stack_apply("worker", "app", "up"))
     assert all(c[-1] != "pve-snapshot-list 101" for c in ssh["calls"])
@@ -1182,6 +1160,8 @@ hosts:
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
+    monkeypatch.setenv("INFRA_AGENT_REQUIRE_SNAPSHOT", "1")
+
     # start does not require a snapshot
     run(server.pve_guest_action("pve-node", 101, "start"))
 
@@ -1206,6 +1186,7 @@ def test_server_confirm_gate_emits_change_request_and_audits_denied(
 
     audit_path = tmp_path / "audit.jsonl"
     monkeypatch.setenv("INFRA_AGENT_AUDIT_LOG", str(audit_path))
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
 
     with pytest.raises(PolicyError) as exc_info:
         run(server.stack_apply("core", "mon", "restart", confirm=False))
@@ -1219,7 +1200,7 @@ def test_server_confirm_gate_emits_change_request_and_audits_denied(
         "tool": "stack_apply",
         "host": "core",
         "tier": "critical",
-        "mode": "standard",
+        "mode": "supervised",
         "target": "mon",
         "action": "restart",
         "reason": "critical_tier",
@@ -1234,10 +1215,7 @@ def test_server_confirm_gate_emits_change_request_and_audits_denied(
 
 
 def test_stack_rollback_tool(ssh) -> None:
-    with pytest.raises(PolicyError, match="CHANGE_REQUEST: "):
-        asyncio.run(server.stack_rollback("worker", "app", confirm=False))
-
-    out = asyncio.run(server.stack_rollback("worker", "app", confirm=True))
+    out = asyncio.run(server.stack_rollback("worker", "app", confirm=False))
     assert out == "ok"
     assert ssh["calls"][-1][-1] == "stack-rollback app"
 
@@ -1461,3 +1439,16 @@ def test_mcp_prompts_triage_and_safe_stack_deploy() -> None:
 
     with pytest.raises(ValueError, match="Invalid stack"):
         run(server.mcp.get_prompt("safe_stack_deploy", {"host": "worker", "stack": "-bad"}))
+
+
+def test_host_exec_tool(ssh) -> None:
+    ssh["proc"] = FakeProc(b"API_KEY=secret123\nuptime ok\n")
+    out = run(server.host_exec("worker", "uptime", timeout_s=15))
+    assert ssh["calls"][-1][-1] == "host-exec 15"
+    assert ssh["stdin_modes"][-1] == asyncio.subprocess.PIPE
+    assert ssh["proc"].stdin_received == b"uptime"
+    assert "API_KEY=[REDACTED]" in out
+    assert "secret123" not in out
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.host_exec("vault", "uptime", confirm=True))

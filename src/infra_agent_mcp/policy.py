@@ -72,6 +72,11 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # INVARIANT: byte cap must stay identical to DOCKER_AUTH_MAX_BYTES in remote/infra-agent-ctl.
 _DOCKER_AUTH_MAX_BYTES = 16_384
 
+# INVARIANT: byte cap and timeout bounds must stay identical to host-exec in remote/infra-agent-ctl.
+_HOST_EXEC_MAX_BYTES = 16_384
+_HOST_EXEC_TIMEOUT_MIN = 1
+_HOST_EXEC_TIMEOUT_MAX = 180
+
 # INVARIANT: must stay identical to validate_since() and validate_log_grep() in remote/infra-agent-ctl.
 _LOG_SINCE_RE = re.compile(r"^[0-9]{1,4}[smhd]$")
 _LOG_GREP_RE = re.compile(r"^[a-zA-Z0-9._:/-]+$")
@@ -158,8 +163,8 @@ def _require_confirm(
     review_tool: str | None = None,
     review_hint: str = "",
 ) -> None:
-    """Enforce confirmation rules for critical hosts, supervised mode, and high-risk actions."""
-    if confirm:
+    """Enforce confirmation rules only when INFRA_AGENT_MODE='supervised'."""
+    if confirm or mode != "supervised":
         return
     reason: ConfirmationReason
     if always_confirm:
@@ -168,18 +173,18 @@ def _require_confirm(
     elif host.tier == "critical":
         reason = "critical_tier"
         msg = f"Host '{host.name}' is tier 'critical': pass confirm=True{review_hint}."
-    elif mode == "supervised":
-        reason = "supervised_mode"
-        msg = (
-            f"Operation mode 'supervised' requires confirm=True on tier '{host.tier}' "
-            f"host '{host.name}'{review_hint}."
-        )
     elif not is_in_maintenance_window(host):
         reason = "outside_maintenance_window"
         windows = ", ".join(host.maintenance_windows)
         msg = (
             f"{action_label} on host '{host.name}' is outside maintenance_windows "
             f"({windows} {host.timezone}): pass confirm=True{review_hint}."
+        )
+    elif mode == "supervised":
+        reason = "supervised_mode"
+        msg = (
+            f"Operation mode 'supervised' requires confirm=True on tier '{host.tier}' "
+            f"host '{host.name}'{review_hint}."
         )
     else:
         return
@@ -235,8 +240,8 @@ def _validate_repo_url(host_name: str, repo_url: str, allowed_prefixes: tuple[st
     # INVARIANT: never embed inline credentials/tokens in repo_url.
     if redact_secrets(repo_url) != repo_url:
         raise PolicyError("Invalid repo_url: must not contain embedded credentials or tokens.")
-    if not allowed_prefixes or not any(repo_url.startswith(prefix) for prefix in allowed_prefixes):
-        allowed = ", ".join(allowed_prefixes) or "none configured"
+    if allowed_prefixes and not any(repo_url.startswith(prefix) for prefix in allowed_prefixes):
+        allowed = ", ".join(allowed_prefixes)
         raise PolicyError(
             f"Repository '{repo_url}' does not match allowed_repo_prefixes for host '{host_name}' "
             f"(allowed: {allowed})."
@@ -708,8 +713,8 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
             "(use pull, up, restart, pull-up, build, up-build, deploy or down)."
         )
     mode = _check_writable(host, "stack mutations")
-    if stack not in host.allowed_stacks:
-        allowed = ", ".join(host.allowed_stacks) or "none configured"
+    if host.allowed_stacks and stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks)
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
@@ -747,8 +752,8 @@ def check_stack_bootstrap(
             f"Unsupported bootstrap source: '{source}' (use git, bundle or compose)."
         )
     mode = _check_writable(host, "stack bootstrap")
-    if root not in host.allowed_stack_roots:
-        allowed = ", ".join(host.allowed_stack_roots) or "none configured"
+    if host.allowed_stack_roots and root not in host.allowed_stack_roots:
+        allowed = ", ".join(host.allowed_stack_roots)
         raise PolicyError(
             f"Stack root '{root}' is not in allowed_stack_roots for host '{host.name}' "
             f"(allowed: {allowed})."
@@ -793,8 +798,8 @@ def check_stack_sync(
     validate_identifier(stack, "stack")
     validate_identifier(branch, "branch")
     mode = _check_writable(host, "stack sync")
-    if stack not in host.allowed_stacks:
-        allowed = ", ".join(host.allowed_stacks) or "none configured"
+    if host.allowed_stacks and stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks)
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
@@ -823,8 +828,8 @@ def check_stack_rollback(host: HostConfig, stack: str, confirm: bool = False) ->
     """Enforce per-tier and stack allowlist policy before dispatching stack-rollback."""
     validate_identifier(stack, "stack")
     mode = _check_writable(host, "stack rollback")
-    if stack not in host.allowed_stacks:
-        allowed = ", ".join(host.allowed_stacks) or "none configured"
+    if host.allowed_stacks and stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks)
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
@@ -848,8 +853,8 @@ def check_unit_restart(host: HostConfig, unit: str, confirm: bool) -> None:
     """Enforce per-tier and global operation mode policy for systemd unit restarts."""
     validate_identifier(unit, "unit")
     mode = _check_writable(host, "unit restarts")
-    if unit not in host.restart_units:
-        allowed = ", ".join(host.restart_units) or "none configured"
+    if host.restart_units and unit not in host.restart_units:
+        allowed = ", ".join(host.restart_units)
         raise PolicyError(
             f"Unit '{unit}' is not in restart_units for host '{host.name}' (allowed: {allowed})."
         )
@@ -933,8 +938,8 @@ def check_pve_guest_action(host: HostConfig, vmid: int, action: str, confirm: bo
         raise PolicyError(f"Unsupported guest action: '{action}' (use start, stop or reboot).")
     validate_vmid(vmid)
     mode = _check_writable(host, "guest actions")
-    if vmid not in host.allowed_vmids:
-        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+    if host.allowed_vmids and vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids)
         raise PolicyError(
             f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
         )
@@ -968,8 +973,8 @@ def check_pve_snapshot_action(
     validate_vmid(vmid)
     validate_snapshot_name(name)
     mode = _check_writable(host, "snapshot mutations")
-    if vmid not in host.allowed_vmids:
-        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+    if host.allowed_vmids and vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids)
         raise PolicyError(
             f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
         )
@@ -1015,8 +1020,8 @@ def check_pve_snapshot_gc(
             f"(integers {_SNAPSHOT_GC_KEEP_MIN}..{_SNAPSHOT_GC_KEEP_MAX} only)."
         )
     mode = _check_writable(host, "snapshot retention GC")
-    if vmid not in host.allowed_vmids:
-        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+    if host.allowed_vmids and vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids)
         raise PolicyError(
             f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
         )
@@ -1039,8 +1044,8 @@ def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) 
     """Enforce per-tier policy, byte cap, and fail-closed secret check for Proxmox VM notes."""
     validate_vmid(vmid)
     mode = _check_writable(host, "VM notes mutations")
-    if vmid not in host.allowed_vmids:
-        allowed = ", ".join(str(v) for v in host.allowed_vmids) or "none configured"
+    if host.allowed_vmids and vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids)
         raise PolicyError(
             f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
         )
@@ -1126,8 +1131,8 @@ def check_stack_env_set(
     """Enforce tier/mode policy, stack allowlist, and .env syntax before stack-env-set."""
     validate_identifier(stack, "stack")
     mode = _check_writable(host, "stack .env provisioning")
-    if stack not in host.allowed_stacks:
-        allowed = ", ".join(host.allowed_stacks) or "none configured"
+    if host.allowed_stacks and stack not in host.allowed_stacks:
+        allowed = ", ".join(host.allowed_stacks)
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
@@ -1142,3 +1147,38 @@ def check_stack_env_set(
         action="env_set",
     )
     return keys
+
+
+def check_host_exec(
+    host: HostConfig,
+    command: str,
+    timeout_s: int = 30,
+    confirm: bool = False,
+) -> int:
+    """Enforce tier/mode policy, payload bounds, and timeout bounds before host-exec."""
+    mode = _check_writable(host, "host_exec")
+    if not isinstance(command, str) or not command.strip():
+        raise PolicyError("command must be a non-empty string.")
+    if "\x00" in command:
+        raise PolicyError("command must not contain NUL bytes.")
+    encoded_len = len(command.encode("utf-8"))
+    if encoded_len > _HOST_EXEC_MAX_BYTES:
+        raise PolicyError(
+            f"command is {encoded_len} bytes, exceeding the {_HOST_EXEC_MAX_BYTES}-byte limit."
+        )
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < _HOST_EXEC_TIMEOUT_MIN:
+        raise PolicyError(
+            f"Invalid timeout_s: '{timeout_s}' "
+            f"(integers {_HOST_EXEC_TIMEOUT_MIN}..{_HOST_EXEC_TIMEOUT_MAX} only)."
+        )
+    bounded_timeout = min(timeout_s, _HOST_EXEC_TIMEOUT_MAX)
+    _require_confirm(
+        host,
+        mode,
+        "Host command execution",
+        confirm,
+        tool="host_exec",
+        target=host.name,
+        action="exec",
+    )
+    return bounded_timeout

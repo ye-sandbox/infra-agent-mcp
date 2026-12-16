@@ -743,10 +743,10 @@ def test_pve_guest_denials(pve_env, command, message) -> None:
     assert "qm start" not in log and "qm destroy" not in log
 
 
-def test_pve_guest_denied_without_vmids_conf(pve_env) -> None:
+def test_pve_guest_allowed_without_vmids_conf(pve_env) -> None:
     (pve_env["conf"] / "vmids.conf").unlink()
-    r, _ = call_pve(pve_env, "pve-guest 101 start", qm="101")
-    assert r.returncode != 0 and "vmids config not found" in r.stderr
+    r, log = call_pve(pve_env, "pve-guest 101 start", qm="101")
+    assert r.returncode == 0 and "qm start 101" in log
 
 
 def test_pve_guest_blocked_in_readonly_mode(pve_env) -> None:
@@ -825,8 +825,8 @@ def test_pve_snapshot_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> Non
         assert r.returncode != 0 and "readonly" in r.stderr
     (pve_env["conf"] / "mode").unlink()
     (pve_env["conf"] / "vmids.conf").unlink()
-    r, _ = call_pve(pve_env, "pve-snapshot 101 create agent-pre", qm="101")
-    assert r.returncode != 0 and "vmids config not found" in r.stderr
+    r, log = call_pve(pve_env, "pve-snapshot 101 create agent-pre", qm="101")
+    assert r.returncode == 0 and "qm snapshot 101 agent-pre" in log
 
 
 def test_pve_snapshot_gc_vm_and_lxc(pve_env) -> None:
@@ -893,7 +893,7 @@ def test_pve_snapshot_gc_blocked_in_readonly_and_missing_vmids_conf(pve_env) -> 
     (pve_env["conf"] / "mode").unlink()
     (pve_env["conf"] / "vmids.conf").unlink()
     r, _ = call_pve(pve_env, "pve-snapshot-gc 101 2", qm="101")
-    assert r.returncode != 0 and "vmids config not found" in r.stderr
+    assert r.returncode == 0
 
 
 def test_pve_notes_get_extracts_only_description(pve_env) -> None:
@@ -959,7 +959,7 @@ def test_pve_notes_set_stdin_and_guardrails(pve_env, tmp_path) -> None:
     (pve_env["conf"] / "mode").unlink()
     (pve_env["conf"] / "vmids.conf").unlink()
     r_noconf, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"ok", qm="101")
-    assert r_noconf.returncode != 0 and "vmids config not found" in r_noconf.stderr
+    assert r_noconf.returncode == 0
 
 
 def _setup_bootstrap_env(env, tmp_path):
@@ -1866,3 +1866,32 @@ exit 0
     r_ro, _ = call(env, "stack-rollback rollapp")
     assert r_ro.returncode != 0
     assert "readonly" in r_ro.stderr
+
+
+def test_host_exec_and_readonly_and_bounds(env) -> None:
+    r, _ = _call_bootstrap(env, "host-exec 10", stdin_bytes=b"echo hello-facilitator\n")
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "hello-facilitator"
+
+    # Rejects empty, NUL, and oversized payloads, plus invalid timeouts.
+    r_empty, _ = _call_bootstrap(env, "host-exec 10", stdin_bytes=b"")
+    assert r_empty.returncode != 0 and "empty" in r_empty.stderr
+    r_nul, _ = _call_bootstrap(env, "host-exec 10", stdin_bytes=b"echo\x00hi")
+    assert r_nul.returncode != 0 and "NUL" in r_nul.stderr
+    r_big, _ = _call_bootstrap(env, "host-exec 10", stdin_bytes=b"a" * 16385)
+    assert r_big.returncode != 0 and "exceeds 16384" in r_big.stderr
+    r_bad_t, _ = _call_bootstrap(env, "host-exec abc", stdin_bytes=b"echo hi")
+    assert r_bad_t.returncode != 0 and "invalid timeout_s" in r_bad_t.stderr
+
+    # readonly mode blocks host-exec.
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = _call_bootstrap(env, "host-exec 10", stdin_bytes=b"echo hi")
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
+
+
+def test_stack_updates_autodiscovery(env) -> None:
+    # No stack names passed: reads stacks from stacks.conf, or prints header if empty.
+    (env["conf"] / "stacks.conf").unlink()
+    r_empty, _ = call(env, "stack-updates offline")
+    assert r_empty.returncode == 0
+    assert r_empty.stdout.strip() == "STACK\tRUNNING\tGIT\tIMAGE\tSTATUS"

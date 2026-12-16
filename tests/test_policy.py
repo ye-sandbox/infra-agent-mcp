@@ -39,8 +39,10 @@ def test_sensitive_host_blocks_all_stack_mutations() -> None:
         check_stack_apply(host, "vw", "restart", confirm=True)
 
 
-def test_critical_host_requires_explicit_confirm() -> None:
+def test_critical_host_allows_direct_in_facilitator_and_requires_confirm_in_supervised(monkeypatch) -> None:
     host = HostConfig(name="core", ssh_host="core-infra", tier="critical", allowed_stacks=("grafana",))
+    check_stack_apply(host, "grafana", "restart", confirm=False)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
     with pytest.raises(PolicyError, match="confirm=True"):
         check_stack_apply(host, "grafana", "restart", confirm=False)
     check_stack_apply(host, "grafana", "restart", confirm=True)
@@ -151,32 +153,28 @@ def test_load_hosts_empty_file(tmp_path) -> None:
     assert load_hosts(f) == {}
 
 
-def test_unit_restart_policy() -> None:
+def test_unit_restart_policy(monkeypatch) -> None:
     def mk(tier):
         return HostConfig(name="h", ssh_host="h", tier=tier, restart_units=("docker",))
 
     check_unit_restart(mk("operational"), "docker", confirm=False)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_unit_restart(mk("critical"), "docker", confirm=False)
-    check_unit_restart(mk("critical"), "docker", confirm=True)
+    check_unit_restart(mk("critical"), "docker", confirm=False)
     with pytest.raises(PolicyError, match="sensitive"):
         check_unit_restart(mk("sensitive"), "docker", confirm=True)
     with pytest.raises(PolicyError, match="restart_units"):
         check_unit_restart(mk("operational"), "ssh", confirm=True)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_unit_restart(mk("critical"), "docker", confirm=False)
 
 
-def test_pve_guest_action_policy() -> None:
+def test_pve_guest_action_policy(monkeypatch) -> None:
     def mk(tier):
         return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
 
-    check_pve_guest_action(mk("operational"), 101, "start", confirm=False)
-    for action in ("stop", "reboot"):
-        with pytest.raises(PolicyError, match="confirm"):
-            check_pve_guest_action(mk("operational"), 101, action, confirm=False)
-        check_pve_guest_action(mk("operational"), 101, action, confirm=True)
-    with pytest.raises(PolicyError, match="confirm"):
-        check_pve_guest_action(mk("critical"), 101, "start", confirm=False)
-    check_pve_guest_action(mk("critical"), 101, "start", confirm=True)
+    for action in ("start", "stop", "reboot"):
+        check_pve_guest_action(mk("operational"), 101, action, confirm=False)
+        check_pve_guest_action(mk("critical"), 101, action, confirm=False)
     with pytest.raises(PolicyError, match="sensitive"):
         check_pve_guest_action(mk("sensitive"), 101, "start", confirm=True)
     with pytest.raises(PolicyError, match="allowed_vmids"):
@@ -185,6 +183,9 @@ def test_pve_guest_action_policy() -> None:
         check_pve_guest_action(mk("operational"), 5, "start", confirm=True)
     with pytest.raises(PolicyError, match="Unsupported"):
         check_pve_guest_action(mk("operational"), 101, "destroy", confirm=True)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="confirm"):
+        check_pve_guest_action(mk("operational"), 101, "stop", confirm=False)
 
 
 def test_load_hosts_allowed_vmids(tmp_path) -> None:
@@ -202,15 +203,17 @@ def test_load_hosts_allowed_vmids(tmp_path) -> None:
             load_hosts(f)
 
 
-def test_pull_up_follows_stack_apply_policy() -> None:
+def test_pull_up_follows_stack_apply_policy(monkeypatch) -> None:
     op = HostConfig(name="w", ssh_host="w", tier="operational", allowed_stacks=("app",))
     check_stack_apply(op, "app", "pull-up", confirm=False)
     crit = HostConfig(name="c", ssh_host="c", tier="critical", allowed_stacks=("app",))
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_apply(crit, "app", "pull-up", confirm=False)
+    check_stack_apply(crit, "app", "pull-up", confirm=False)
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
     with pytest.raises(PolicyError, match="sensitive"):
         check_stack_apply(sens, "app", "pull-up", confirm=True)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_stack_apply(crit, "app", "pull-up", confirm=False)
 
 
 def test_stack_apply_build_up_build_deploy_and_down_policy() -> None:
@@ -218,23 +221,11 @@ def test_stack_apply_build_up_build_deploy_and_down_policy() -> None:
     crit = HostConfig(name="c", ssh_host="c", tier="critical", allowed_stacks=("app",))
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
 
-    for action in ("build", "up-build", "deploy"):
+    for action in ("build", "up-build", "deploy", "down"):
         check_stack_apply(op, "app", action, confirm=False)
-        with pytest.raises(PolicyError, match="confirm=True"):
-            check_stack_apply(crit, "app", action, confirm=False)
-        check_stack_apply(crit, "app", action, confirm=True)
+        check_stack_apply(crit, "app", action, confirm=False)
         with pytest.raises(PolicyError, match="sensitive"):
             check_stack_apply(sens, "app", action, confirm=True)
-
-    # down always requires confirm=True on every non-sensitive tier.
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_apply(op, "app", "down", confirm=False)
-    check_stack_apply(op, "app", "down", confirm=True)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_apply(crit, "app", "down", confirm=False)
-    check_stack_apply(crit, "app", "down", confirm=True)
-    with pytest.raises(PolicyError, match="sensitive"):
-        check_stack_apply(sens, "app", "down", confirm=True)
 
     with pytest.raises(PolicyError, match="allowed_stacks"):
         check_stack_apply(op, "other", "deploy", confirm=True)
@@ -247,13 +238,8 @@ def test_stack_rollback_policy() -> None:
     crit = HostConfig(name="core", ssh_host="c", tier="critical", allowed_stacks=("app",))
     sens = HostConfig(name="vault", ssh_host="v", tier="sensitive", allowed_stacks=("app",))
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_rollback(op, "app", confirm=False)
-    check_stack_rollback(op, "app", confirm=True)
-
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_rollback(crit, "app", confirm=False)
-    check_stack_rollback(crit, "app", confirm=True)
+    check_stack_rollback(op, "app", confirm=False)
+    check_stack_rollback(crit, "app", confirm=False)
 
     with pytest.raises(PolicyError, match="sensitive"):
         check_stack_rollback(sens, "app", confirm=True)
@@ -268,9 +254,7 @@ def test_stack_rollback_policy() -> None:
 def test_docker_prune_tiers() -> None:
     check_docker_prune(HostConfig(name="w", ssh_host="w", tier="operational"), confirm=False)
     crit = HostConfig(name="c", ssh_host="c", tier="critical")
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_docker_prune(crit, confirm=False)
-    check_docker_prune(crit, confirm=True)
+    check_docker_prune(crit, confirm=False)
     with pytest.raises(PolicyError, match="sensitive"):
         check_docker_prune(HostConfig(name="v", ssh_host="v", tier="sensitive"), confirm=True)
 
@@ -296,9 +280,7 @@ def test_journal_vacuum_validation_and_tiers() -> None:
         check_journal_vacuum(op, "", "", confirm=False)
 
     crit = HostConfig(name="c", ssh_host="c", tier="critical")
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_journal_vacuum(crit, "7d", "", confirm=False)
-    check_journal_vacuum(crit, "7d", "", confirm=True)
+    check_journal_vacuum(crit, "7d", "", confirm=False)
 
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
     with pytest.raises(PolicyError, match="sensitive"):
@@ -310,9 +292,7 @@ def test_os_security_upgrade_tiers(monkeypatch) -> None:
     check_os_security_upgrade(op, confirm=False)
 
     crit = HostConfig(name="c", ssh_host="c", tier="critical")
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_os_security_upgrade(crit, confirm=False)
-    check_os_security_upgrade(crit, confirm=True)
+    check_os_security_upgrade(crit, confirm=False)
 
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
     with pytest.raises(PolicyError, match="sensitive"):
@@ -345,20 +325,14 @@ def test_pve_snapshot_action_policy() -> None:
     check_pve_snapshot_action(mk("operational"), 101, "create", "agent-pre", confirm=False)
     with pytest.raises(PolicyError, match="agent-"):
         check_pve_snapshot_action(mk("operational"), 101, "create", "manual-snap", confirm=True)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_pve_snapshot_action(mk("operational"), 101, "rollback", "manual-snap", confirm=False)
-    check_pve_snapshot_action(mk("operational"), 101, "rollback", "manual-snap", confirm=True)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_pve_snapshot_action(mk("operational"), 101, "delete", "agent-pre", confirm=False)
-    check_pve_snapshot_action(mk("operational"), 101, "delete", "agent-pre", confirm=True)
+    check_pve_snapshot_action(mk("operational"), 101, "rollback", "manual-snap", confirm=False)
+    check_pve_snapshot_action(mk("operational"), 101, "delete", "agent-pre", confirm=False)
     with pytest.raises(PolicyError, match="agent-"):
         check_pve_snapshot_action(mk("operational"), 101, "delete", "manual-snap", confirm=True)
 
-    # critical: every action requires confirm=True.
+    # critical: allowed directly in facilitator mode.
     for action, name in (("create", "agent-pre"), ("rollback", "manual-snap"), ("delete", "agent-pre")):
-        with pytest.raises(PolicyError, match="confirm=True"):
-            check_pve_snapshot_action(mk("critical"), 101, action, name, confirm=False)
-        check_pve_snapshot_action(mk("critical"), 101, action, name, confirm=True)
+        check_pve_snapshot_action(mk("critical"), 101, action, name, confirm=False)
 
     # sensitive: all mutations refused.
     for action in ("create", "rollback", "delete"):
@@ -378,21 +352,20 @@ def test_pve_snapshot_action_policy() -> None:
         check_pve_snapshot_action(mk("operational"), 101, "prune", "agent-pre", confirm=True)
 
 
-def test_pve_snapshot_gc_policy() -> None:
+def test_pve_snapshot_gc_policy(monkeypatch) -> None:
     def mk(tier):
         return HostConfig(name="h", ssh_host="h", tier=tier, allowed_vmids=(101,))
 
+    check_pve_snapshot_gc(mk("operational"), 101, 3, confirm=False)
+    check_pve_snapshot_gc(mk("critical"), 101, 3, confirm=False)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
     with pytest.raises(PolicyError, match="confirm=True") as exc_info:
         check_pve_snapshot_gc(mk("operational"), 101, 3, confirm=False)
     payload = _extract_change_request(exc_info.value)
     assert payload["tool"] == "pve_snapshot_gc"
     assert payload["reason"] == "always_confirm"
     assert payload["review_tool"] == "pve_snapshot_list"
-
-    check_pve_snapshot_gc(mk("operational"), 101, 3, confirm=True)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_pve_snapshot_gc(mk("critical"), 101, 3, confirm=False)
-    check_pve_snapshot_gc(mk("critical"), 101, 3, confirm=True)
+    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
     with pytest.raises(PolicyError, match="sensitive"):
         check_pve_snapshot_gc(mk("sensitive"), 101, 3, confirm=True)
 
@@ -419,9 +392,7 @@ def test_pve_notes_set_policy() -> None:
     check_pve_notes_set(mk("operational"), 101, clean, confirm=False)
     check_pve_notes_set(mk("operational"), 101, "a" * 16_384, confirm=False)
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_pve_notes_set(mk("critical"), 101, clean, confirm=False)
-    check_pve_notes_set(mk("critical"), 101, clean, confirm=True)
+    check_pve_notes_set(mk("critical"), 101, clean, confirm=False)
 
     with pytest.raises(PolicyError, match="sensitive"):
         check_pve_notes_set(mk("sensitive"), 101, clean, confirm=True)
@@ -491,13 +462,9 @@ def test_check_stack_bootstrap_policy() -> None:
     check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="git@github.com:org/myapp.git")
     check_stack_bootstrap(mk("operational"), "apps", "myapp", "compose", compose_yaml=clean_compose)
 
-    # critical requires confirm=True
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_bootstrap(
-            mk("critical"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=False
-        )
+    # critical allowed directly in facilitator mode
     check_stack_bootstrap(
-        mk("critical"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=True
+        mk("critical"), "apps", "myapp", "compose", compose_yaml=clean_compose, confirm=False
     )
 
     # sensitive denied
@@ -527,14 +494,14 @@ def test_check_stack_bootstrap_policy() -> None:
         check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="git@github.com:org/a b")
     with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
         check_stack_bootstrap(mk("operational"), "apps", "myapp", "git", repo_url="https://evil.com/org/myapp.git")
-    with pytest.raises(PolicyError, match="allowed_repo_prefixes"):
-        check_stack_bootstrap(
-            mk("operational", prefixes=()),
-            "apps",
-            "myapp",
-            "git",
-            repo_url="git@github.com:org/myapp.git",
-        )
+    # Empty prefixes allows any valid repo_url in facilitator mode.
+    check_stack_bootstrap(
+        mk("operational", prefixes=()),
+        "apps",
+        "myapp",
+        "git",
+        repo_url="git@github.com:org/myapp.git",
+    )
 
     # compose_yaml validation: empty, NUL, size, secrets
     with pytest.raises(PolicyError, match="required"):
@@ -556,12 +523,8 @@ def test_check_self_update_policy() -> None:
     crit = HostConfig(name="c", ssh_host="c", tier="critical")
     sens = HostConfig(name="v", ssh_host="v", tier="sensitive")
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_self_update(op, confirm=False)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_self_update(crit, confirm=False)
-    check_self_update(op, confirm=True)
-    check_self_update(crit, confirm=True)
+    check_self_update(op, confirm=False)
+    check_self_update(crit, confirm=False)
     with pytest.raises(PolicyError, match="sensitive"):
         check_self_update(sens, confirm=True)
 
@@ -639,17 +602,8 @@ def test_check_stack_bootstrap_bundle_and_sync_policy() -> None:
     check_stack_bootstrap(
         mk("operational"), "apps", "app", "bundle", repo_url="https://github.com/org/app.git"
     )
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_bootstrap(
-            mk("critical"), "apps", "app", "bundle", repo_url="https://github.com/org/app.git"
-        )
     check_stack_bootstrap(
-        mk("critical"),
-        "apps",
-        "app",
-        "bundle",
-        repo_url="https://github.com/org/app.git",
-        confirm=True,
+        mk("critical"), "apps", "app", "bundle", repo_url="https://github.com/org/app.git"
     )
     with pytest.raises(PolicyError, match="sensitive"):
         check_stack_bootstrap(
@@ -684,11 +638,7 @@ def test_check_stack_bootstrap_bundle_and_sync_policy() -> None:
         check_stack_sync(mk("operational"), "app", repo_url="https://github.com/org/other.git")
         == "https://github.com/org/other.git"
     )
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_sync(mk("critical"), "app", confirm=False)
-    assert (
-        check_stack_sync(mk("critical"), "app", confirm=True) == "https://github.com/org/app.git"
-    )
+    assert check_stack_sync(mk("critical"), "app", confirm=False) == "https://github.com/org/app.git"
     with pytest.raises(PolicyError, match="sensitive"):
         check_stack_sync(mk("sensitive"), "app", confirm=True)
     with pytest.raises(PolicyError, match="allowed_stacks"):
@@ -787,12 +737,11 @@ def test_operation_mode_observer_and_supervised_and_autonomous(monkeypatch) -> N
     with pytest.raises(PolicyError, match="sensitive"):
         check_docker_prune(sens, confirm=True)
 
-    # autonomous: preserves P0 guardrails (sensitive, critical confirm, allowlists, redaction)
+    # autonomous: preserves P0 guardrails (sensitive, explicit allowlists, redaction)
     monkeypatch.setenv("INFRA_AGENT_MODE", "autonomous")
     with pytest.raises(PolicyError, match="sensitive"):
         check_docker_prune(sens, confirm=True)
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_apply(crit, "app", "restart", confirm=False)
+    check_stack_apply(crit, "app", "restart", confirm=False)
     with pytest.raises(PolicyError, match="allowed_stacks"):
         check_stack_apply(op, "other", "restart", confirm=True)
     check_stack_apply(op, "app", "restart", confirm=False)
@@ -871,9 +820,7 @@ def test_check_stack_env_set_validation_and_tiers(monkeypatch) -> None:
     valid_env = "# comment\nDB_PASS=super_secret_123\nAPI_KEY=abc\n"
     assert check_stack_env_set(op, "app", valid_env) == ["DB_PASS", "API_KEY"]
 
-    with pytest.raises(PolicyError, match="confirm=True"):
-        check_stack_env_set(crit, "app", valid_env, confirm=False)
-    assert check_stack_env_set(crit, "app", valid_env, confirm=True) == ["DB_PASS", "API_KEY"]
+    assert check_stack_env_set(crit, "app", valid_env, confirm=False) == ["DB_PASS", "API_KEY"]
 
     with pytest.raises(PolicyError, match="sensitive"):
         check_stack_env_set(sens, "app", valid_env, confirm=True)
@@ -975,14 +922,17 @@ def test_is_in_maintenance_window_and_enforcement(monkeypatch) -> None:
     assert is_in_maintenance_window(host, datetime(2026, 12, 15, 0, 45, tzinfo=sp)) is True
     assert is_in_maintenance_window(host, datetime(2026, 12, 15, 1, 0, tzinfo=sp)) is False
 
-    # Outside window requires confirm=True; inside window does not
+    # Outside window requires confirm=True in supervised mode; facilitator standard allows direct
     monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: False)
+    check_stack_apply(host, "app", "up", confirm=False)
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
     with pytest.raises(PolicyError, match="maintenance_windows"):
         check_stack_apply(host, "app", "up", confirm=False)
     check_stack_apply(host, "app", "up", confirm=True)
 
     monkeypatch.setattr("infra_agent_mcp.policy.is_in_maintenance_window", lambda _h: True)
-    check_stack_apply(host, "app", "up", confirm=False)
+    with pytest.raises(PolicyError, match="supervised"):
+        check_stack_apply(host, "app", "up", confirm=False)
 
 
 def test_load_hosts_snapshot_fields_and_validation(tmp_path) -> None:
@@ -1097,6 +1047,9 @@ def test_change_request_payload_reasons_and_all_mutating_checks(monkeypatch) -> 
         allowed_vmids=(102,),
     )
 
+    # Verify CHANGE_REQUEST payload reasons in supervised mode
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+
     # 1. always_confirm
     with pytest.raises(PolicyError) as exc_info:
         check_stack_apply(op, "app", "down", confirm=False)
@@ -1105,7 +1058,7 @@ def test_change_request_payload_reasons_and_all_mutating_checks(monkeypatch) -> 
         "tool": "stack_apply",
         "host": "worker",
         "tier": "operational",
-        "mode": "standard",
+        "mode": "supervised",
         "target": "app",
         "action": "down",
         "reason": "always_confirm",
@@ -1119,13 +1072,11 @@ def test_change_request_payload_reasons_and_all_mutating_checks(monkeypatch) -> 
     assert _extract_change_request(exc_info.value)["reason"] == "critical_tier"
 
     # 3. supervised_mode
-    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
     with pytest.raises(PolicyError) as exc_info:
         check_stack_apply(op, "app", "restart", confirm=False)
     payload = _extract_change_request(exc_info.value)
     assert payload["reason"] == "supervised_mode"
     assert payload["mode"] == "supervised"
-    monkeypatch.delenv("INFRA_AGENT_MODE", raising=False)
 
     # 4. outside_maintenance_window
     windowed = HostConfig(
@@ -1192,3 +1143,42 @@ def test_change_request_payload_reasons_and_all_mutating_checks(monkeypatch) -> 
         actual = _extract_change_request(exc_info.value)
         for key, val in expected.items():
             assert actual[key] == val
+
+
+def test_empty_allowlists_permitted_in_facilitator_mode() -> None:
+    op = HostConfig(name="flex", ssh_host="flex", tier="operational")
+    check_stack_apply(op, "any-stack", "up", confirm=False)
+    check_stack_rollback(op, "any-stack", confirm=False)
+    check_unit_restart(op, "nginx", confirm=False)
+    check_pve_guest_action(op, 105, "start", confirm=False)
+    check_pve_snapshot_action(op, 105, "create", "agent-pre", confirm=False)
+    check_pve_notes_set(op, 105, "# notes", confirm=False)
+    check_stack_bootstrap(op, "apps", "newapp", "git", repo_url="https://github.com/org/newapp.git")
+
+
+def test_check_host_exec_policy(monkeypatch) -> None:
+    from infra_agent_mcp.policy import _HOST_EXEC_MAX_BYTES, check_host_exec
+
+    op = HostConfig(name="worker", ssh_host="worker", tier="operational")
+    sens = HostConfig(name="vault", ssh_host="vault", tier="sensitive")
+
+    assert check_host_exec(op, "uptime", timeout_s=30) == 30
+    assert check_host_exec(op, "uptime", timeout_s=999) == 180
+
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_host_exec(sens, "uptime", confirm=True)
+    with pytest.raises(PolicyError, match="non-empty"):
+        check_host_exec(op, "   ")
+    with pytest.raises(PolicyError, match="NUL"):
+        check_host_exec(op, "echo\x00hi")
+    with pytest.raises(PolicyError, match=f"{_HOST_EXEC_MAX_BYTES}-byte"):
+        check_host_exec(op, "x" * (_HOST_EXEC_MAX_BYTES + 1))
+    with pytest.raises(PolicyError, match="Invalid timeout_s"):
+        check_host_exec(op, "uptime", timeout_s=0)
+    with pytest.raises(PolicyError, match="Invalid timeout_s"):
+        check_host_exec(op, "uptime", timeout_s=True)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_host_exec(op, "uptime", confirm=False)
+    assert check_host_exec(op, "uptime", confirm=True) == 30

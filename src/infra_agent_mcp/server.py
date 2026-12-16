@@ -38,6 +38,7 @@ from infra_agent_mcp.policy import (
     HostConfig,
     PolicyError,
     check_docker_prune,
+    check_host_exec,
     check_journal_vacuum,
     check_os_security_upgrade,
     check_pve_guest_action,
@@ -225,7 +226,12 @@ async def _require_recent_agent_snapshot(
     max_age_hours: float,
     action_label: str,
 ) -> None:
-    """Fail closed with PolicyError unless an `agent-*` snapshot exists within max_age_hours."""
+    """Enforce recent `agent-*` snapshot only when INFRA_AGENT_REQUIRE_SNAPSHOT=1 or supervised."""
+    if (
+        os.environ.get("INFRA_AGENT_REQUIRE_SNAPSHOT", "").strip() != "1"
+        and get_operation_mode() != "supervised"
+    ):
+        return
     raw = await _run_remote(pve_cfg, f"pve-snapshot-list {vmid}")
     snapshots = parse_pve_snapshots(raw)
     recent = latest_recent_agent_snapshot(
@@ -312,8 +318,8 @@ async def _resolve_no_auth_git_updates(cfg: HostConfig, tsv: str) -> str:
 
 def _require_stack(cfg: HostConfig, stack: str) -> None:
     validate_identifier(stack, "stack")
-    if stack not in cfg.allowed_stacks:
-        allowed = ", ".join(cfg.allowed_stacks) or "none configured"
+    if cfg.allowed_stacks and stack not in cfg.allowed_stacks:
+        allowed = ", ".join(cfg.allowed_stacks)
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{cfg.name}' (allowed: {allowed})."
         )
@@ -508,8 +514,8 @@ async def service_logs(
     validate_identifier(target, "target")
     bounded = max(1, min(lines, 500))
     if source == "journal":
-        if target not in cfg.allowed_units:
-            allowed = ", ".join(cfg.allowed_units) or "none configured"
+        if cfg.allowed_units and target not in cfg.allowed_units:
+            allowed = ", ".join(cfg.allowed_units)
             raise PolicyError(
                 f"Unit '{target}' not in allowed_units for host '{cfg.name}' (allowed: {allowed})."
             )
@@ -529,8 +535,8 @@ async def unit_status(host: str, unit: str) -> str:
     """Show `systemctl status` (state, PID, memory, last exit) for an allowlisted systemd unit."""
     cfg = _get_host(host)
     validate_identifier(unit, "unit")
-    if unit not in cfg.allowed_units:
-        allowed = ", ".join(cfg.allowed_units) or "none configured"
+    if cfg.allowed_units and unit not in cfg.allowed_units:
+        allowed = ", ".join(cfg.allowed_units)
         raise PolicyError(
             f"Unit '{unit}' not in allowed_units for host '{cfg.name}' (allowed: {allowed})."
         )
@@ -566,14 +572,19 @@ async def stack_plan(host: str, stack: str) -> str:
 
 
 async def _run_stack_updates_for_host(cfg: HostConfig, check_registry: bool) -> str:
-    """Validate allowed_stacks and execute stack-updates (plus local no-auth resolution) for one host."""
+    """Execute stack-updates (plus local no-auth resolution) for one host."""
     for stack in cfg.allowed_stacks:
         validate_identifier(stack, "stack")
     mode = "registry" if check_registry else "offline"
     timeout_s = _SSH_BUILD_TIMEOUT_S if check_registry else _SSH_TIMEOUT_S
+    remote_cmd = (
+        f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}"
+        if cfg.allowed_stacks
+        else f"stack-updates {mode}"
+    )
     raw = await _run_remote(
         cfg,
-        f"stack-updates {mode} {' '.join(cfg.allowed_stacks)}",
+        remote_cmd,
         timeout_s=timeout_s,
     )
     return await _resolve_no_auth_git_updates(cfg, raw)
@@ -581,47 +592,35 @@ async def _run_stack_updates_for_host(cfg: HostConfig, check_registry: bool) -> 
 
 @_audited_tool(annotations=_READ)
 async def stack_updates(host: str, check_registry: bool = False) -> str:
-    """Check batch git/image drift and container sync across all allowlisted stacks on a host.
+    """Check batch git/image drift and container sync across stacks on a host.
 
     Returns a compact TSV table (STACK, RUNNING, GIT, IMAGE, STATUS).
     - check_registry=False (default, 60s timeout): offline image comparison + git ls-remote.
     - check_registry=True (180s timeout): also runs `docker compose pull --dry-run` per stack.
     """
     cfg = _get_host(host)
-    if not cfg.allowed_stacks:
-        raise PolicyError(f"No allowed_stacks configured for host '{cfg.name}'.")
     return await _run_stack_updates_for_host(cfg, check_registry)
 
 
 @_audited_tool(annotations=_READ)
 async def fleet_updates(hosts: list[str] | None = None, check_registry: bool = False) -> str:
-    """Check git/image drift and container sync across all fleet hosts with allowed_stacks in parallel.
+    """Check git/image drift and container sync across fleet hosts in parallel.
 
     Returns one consolidated TSV table (HOST, STACK, RUNNING, GIT, IMAGE, STATUS).
     """
-    selected = _resolve_target_hosts(hosts)
-    if hosts:
-        targets = selected
-    else:
-        targets = [cfg for cfg in selected if cfg.allowed_stacks]
-    if not targets:
-        raise PolicyError("No allowed_stacks configured on any target host.")
+    targets = _resolve_target_hosts(hosts)
     for cfg in targets:
         for stack in cfg.allowed_stacks:
             validate_identifier(stack, "stack")
 
-    with_stacks = [cfg for cfg in targets if cfg.allowed_stacks]
     results = await asyncio.gather(
-        *(_run_stack_updates_for_host(cfg, check_registry) for cfg in with_stacks),
+        *(_run_stack_updates_for_host(cfg, check_registry) for cfg in targets),
         return_exceptions=True,
     )
-    by_host = dict(zip([cfg.name for cfg in with_stacks], results, strict=True))
+    by_host = dict(zip([cfg.name for cfg in targets], results, strict=True))
 
     lines = ["HOST\tSTACK\tRUNNING\tGIT\tIMAGE\tSTATUS"]
     for cfg in targets:
-        if not cfg.allowed_stacks:
-            lines.append(f"{cfg.name}\t-\t-\t-\t-\tno-stacks")
-            continue
         res = by_host[cfg.name]
         if isinstance(res, BaseException):
             err = " ".join(redact_secrets(str(res)).splitlines())[:200]
@@ -1047,6 +1046,29 @@ async def pve_notes_set(
     cfg = _get_host(host)
     check_pve_notes_set(cfg, vmid, notes, confirm)
     return await _run_remote(cfg, f"pve-notes-set {vmid}", stdin_data=notes)
+
+
+@_audited_tool(annotations=_WRITE)
+async def host_exec(
+    host: str,
+    command: str,
+    timeout_s: int = 30,
+    confirm: bool = False,
+) -> str:
+    """Run a bounded bash command on a non-sensitive host with secret redaction and truncation.
+
+    Use specialized tools (`fleet_triage`, `service_logs`, `stack_updates`, `stack_apply`) first
+    for minimal token usage; use `host_exec` as a facilitator escape hatch when no dedicated
+    tool covers the inspection or operation.
+    """
+    cfg = _get_host(host)
+    bounded_timeout = check_host_exec(cfg, command, timeout_s=timeout_s, confirm=confirm)
+    return await _run_remote(
+        cfg,
+        f"host-exec {bounded_timeout}",
+        stdin_data=command.encode("utf-8"),
+        timeout_s=bounded_timeout + 5,
+    )
 
 
 @_audited_tool(annotations=_WRITE)

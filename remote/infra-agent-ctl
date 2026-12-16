@@ -21,6 +21,9 @@ GIT_BUNDLE_MAX_BYTES=52428800
 ENV_FILE_MAX_BYTES=65536
 # INVARIANT: byte cap must stay identical to _DOCKER_AUTH_MAX_BYTES in policy.py.
 DOCKER_AUTH_MAX_BYTES=16384
+# INVARIANT: byte cap and timeout bounds must stay identical to host_exec in policy.py.
+HOST_EXEC_MAX_BYTES=16384
+HOST_EXEC_TIMEOUT_MAX=180
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -303,9 +306,11 @@ detect_pve_guest() {
     fi
 }
 
-# INVARIANT: second, independent allowlist (one vmid per line); a missing file denies everything.
+# INVARIANT: optional second allowlist (one vmid per line); if missing or empty, any valid vmid is allowed.
 require_vmid_allowed() {
-    [[ -f "$VMIDS_CONFIG" ]] || fail "vmids config not found ($VMIDS_CONFIG)"
+    if [[ ! -f "$VMIDS_CONFIG" ]] || ! grep -qE '^[[:space:]]*[0-9]+' "$VMIDS_CONFIG"; then
+        return 0
+    fi
     grep -qxF -- "$1" "$VMIDS_CONFIG" || fail "vmid '$1' not in allowlist"
 }
 
@@ -331,7 +336,9 @@ read_git_bundle_stdin() {
 require_repo_allowed() {
     local repo_url="$1"
     [[ "$repo_url" != -* ]] || fail "invalid repo_url: leading '-' forbidden"
-    [[ -f "$REPOS_CONFIG" ]] || fail "repos config not found ($REPOS_CONFIG)"
+    if [[ ! -f "$REPOS_CONFIG" ]] || ! grep -qE '^[[:space:]]*[^#[:space:]]' "$REPOS_CONFIG"; then
+        return 0
+    fi
     local repo_allowed=0 prefix
     while IFS= read -r prefix || [[ -n "$prefix" ]]; do
         [[ -z "$prefix" || "$prefix" == \#* ]] && continue
@@ -683,9 +690,20 @@ case "$subcmd" in
         ;;
 
     stack-updates)
-        [[ ${#args[@]} -ge 3 ]] || fail "usage: stack-updates <offline|registry> <stack1> [stack2 ...]"
+        [[ ${#args[@]} -ge 2 ]] || fail "usage: stack-updates <offline|registry> [stack1 ...]"
         mode="${args[1]}"
         [[ "$mode" == "offline" || "$mode" == "registry" ]] || fail "unsupported stack-updates mode: $mode (use offline or registry)"
+        update_stacks=("${args[@]:2}")
+        if [[ ${#update_stacks[@]} -eq 0 && -f "$STACKS_CONFIG" ]]; then
+            while IFS='=' read -r s_name _rest || [[ -n "$s_name" ]]; do
+                [[ -z "$s_name" || "$s_name" == \#* ]] && continue
+                update_stacks+=("$s_name")
+            done < "$STACKS_CONFIG"
+        fi
+        if [[ ${#update_stacks[@]} -eq 0 ]]; then
+            printf 'STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n'
+            exit 0
+        fi
         if [[ -f "$GIT_DEPLOY_KEY" ]]; then
             printf -v git_ssh_cmd 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes' "$GIT_DEPLOY_KEY"
         else
@@ -694,7 +712,7 @@ case "$subcmd" in
         tmp_ls_err=$(mktemp)
         trap 'rm -f "$tmp_ls_err"' EXIT
         printf 'STACK\tRUNNING\tGIT\tIMAGE\tSTATUS\n'
-        for stack in "${args[@]:2}"; do
+        for stack in "${update_stacks[@]}"; do
             validate_ident "$stack"
             stack_dir=$(resolve_stack_dir "$stack")
             cd "$stack_dir"
@@ -1362,6 +1380,23 @@ case "$subcmd" in
         docker compose config --quiet
         docker compose up -d
         docker compose ps
+        ;;
+
+    host-exec)
+        require_writable
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: host-exec <timeout_s>"
+        exec_timeout="${args[1]}"
+        [[ "$exec_timeout" =~ ^[1-9][0-9]*$ ]] || fail "invalid timeout_s: '$exec_timeout'"
+        (( exec_timeout <= HOST_EXEC_TIMEOUT_MAX )) || exec_timeout="$HOST_EXEC_TIMEOUT_MAX"
+        tmp_exec=$(mktemp)
+        trap 'rm -f "$tmp_exec"' EXIT
+        head -c $((HOST_EXEC_MAX_BYTES + 1)) > "$tmp_exec"
+        exec_bytes=$(wc -c < "$tmp_exec" | tr -d '[:space:]')
+        (( exec_bytes > 0 )) || fail "host-exec command payload is empty"
+        (( exec_bytes <= HOST_EXEC_MAX_BYTES )) || fail "host-exec command payload exceeds ${HOST_EXEC_MAX_BYTES} bytes"
+        non_nul_bytes=$(tr -d '\0' < "$tmp_exec" | wc -c | tr -d '[:space:]')
+        (( non_nul_bytes == exec_bytes )) || fail "host-exec command payload must not contain NUL bytes"
+        timeout "$exec_timeout" bash "$tmp_exec" </dev/null
         ;;
 
     *)
