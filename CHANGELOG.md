@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+### Added
+- Fleet-wide parallel inspection (`fleet_triage`, `fleet_updates`), remote log filtering (`since`, `errors_only`, `grep`) on `service_logs` and `stack_logs`, `service_triage(with_logs=True)`, and `stack_discover`.
+- Zero-token CLI cron pre-check (`infra-agent-check`) with state diffing and cooldown, plus local metadata-only JSONL audit logging (`INFRA_AGENT_AUDIT_LOG`) and `audit_summary`.
+- Transactional rollout and rollback tooling: `stack_rollback` with `.infra-agent-prev` state/image capture, `verify=True` rollout smoke checks with auto-rollback on `stack_apply` and `stack_sync`, and unified `stack_deploy_app`.
+- Scoped host maintenance and Proxmox lifecycle tools: `journal_vacuum`, `os_updates`, `os_security_upgrade`, `pve_snapshot_gc` (`agent-*` retention pruning), bounded `host_exec` via `stdin`, and `host_register` (`hosts.generated.yaml`).
+- Ephemeral workstation registry auth (`with-auth`) piped over `stdin` to `/dev/shm` for `stack_apply` (`pull` / `pull-up`), plus `registry-no-auth` diagnostics and monorepo stack subdirectory resolution in `remote/infra-agent-ctl`.
+- Read-only MCP resources (`infra://hosts`, `infra://profiles/{host}`, `infra://audit/summary`) and reusable prompts (`triage_fleet`, `safe_stack_deploy`).
+- OpenTofu Proxmox workload profiles (`docker`/`db`/`base`), LXC provisioning (`iac/proxmox/lxcs.tf`, `setup-lxc.sh`) with AI/Ollama bootstrap support, and `vm-provision` skill.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`), cross-boundary contract parity tests (`tests/test_contract_parity.py`), and modularized `redaction.py`, `ssh.py`, and `parsers.py`.
+
+### Changed
+- Added permissive facilitator policy behavior alongside `maintenance_windows`, recent `agent-*` snapshot prerequisites (`pve_host`, `pve_vmid`, `snapshot_max_age_hours`), and structured `CHANGE_REQUEST` payloads on `confirm=True` gates.
+
+### Security
+- Enforced cross-boundary validation parity for `journal_vacuum`, `pve_snapshot_gc`, `host_exec`, and log filter parameters across `policy.py` and `remote/infra-agent-ctl`, keeping sensitive payloads (`DOCKER_CONFIG`, `host_exec` scripts) off `$SSH_ORIGINAL_COMMAND` and `syslog`.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added
