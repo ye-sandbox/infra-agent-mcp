@@ -489,7 +489,8 @@ def test_triage_without_docker(env) -> None:
 def test_triage_checks_timers_and_oom(env) -> None:
     r, log = call(env, "triage")
     assert r.returncode == 0
-    assert "systemctl --failed --type=timer" in log
+    assert "systemctl --failed --no-pager --plain --no-legend" in log
+    assert "systemctl --failed --type=timer --no-pager --plain --no-legend" in log
     assert "journalctl -k" in log and "oom-kill" in log
 
 

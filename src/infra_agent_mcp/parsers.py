@@ -11,7 +11,11 @@ _SECTION_RE = re.compile(r"^===\s*(.+?)\s*===$")
 _RUNNING_COUNT_RE = re.compile(r"^running:\s*(\d+)\s+containers\b")
 _SYSTEMCTL_FOOTER_RE = re.compile(r"^\d+\s+loaded units listed\.?$")
 _SYSTEMCTL_HEADER_RE = re.compile(r"^UNIT\s+LOAD\s+ACTIVE\s+SUB\b")
-_SYSTEMCTL_LEGEND_RE = re.compile(r"^(?:LOAD|ACTIVE|SUB)\s*=|^To show all\b")
+# INVARIANT: systemd >= 25x emits a multi-line legend ("Legend: LOAD   → ...",
+# "ACTIVE → ...", "SUB    → ..."); older/C-locale builds use "=" or "->".
+_SYSTEMCTL_LEGEND_RE = re.compile(
+    r"^(?:Legend:|(?:LOAD|ACTIVE|SUB)\s*(?:=|→|->)|To show all\b)"
+)
 _PVE_SNAP_TREE_PREFIX_RE = re.compile(r"^[ \t|`+\\]*->\s*")
 _PVE_SNAPTIME_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?)(?:\s+(.*))?$"

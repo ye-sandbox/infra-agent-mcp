@@ -462,10 +462,10 @@ case "$subcmd" in
             echo "docker not installed on this host; container checks skipped"
         fi
         echo "=== FAILED SYSTEMD UNITS ==="
-        failed_units_out=$(systemctl --failed --no-pager --plain || true)
+        failed_units_out=$(systemctl --failed --no-pager --plain --no-legend || true)
         [[ -n "$failed_units_out" ]] && printf '%s\n' "$failed_units_out"
         echo "=== FAILED TIMERS ==="
-        systemctl --failed --type=timer --no-pager --plain || true
+        systemctl --failed --type=timer --no-pager --plain --no-legend || true
         echo "=== RECENT OOM KILLS (24h) ==="
         journalctl -k --since "24 hours ago" --no-pager -n 20 -g 'out of memory|oom-kill' 2>&1 || true
         if (( triage_with_logs )); then
