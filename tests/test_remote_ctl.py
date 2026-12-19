@@ -597,8 +597,33 @@ local-lvm     lvmthin     active       400000000        50000000       350000000
 nas-bak           dir   inactive               0               0               0    0.00%
 EOF
 elif [[ "$1" == "list" ]]; then
-    echo "Volid                                       Format  Type              Size VMID"
-    echo "${2}:iso/ubuntu-24.04-live-server-amd64.iso  iso     iso          2700000000"
+    st="$2"
+    ctype="$4"
+    if [[ "$ctype" == *,* ]]; then
+        echo "400 Parameter verification failed." >&2
+        echo "content: invalid format - invalid content type '${ctype}'" >&2
+        exit 255
+    fi
+    if [[ "$st" == "missing-st" ]]; then
+        echo "storage '${st}' does not exist" >&2
+        exit 255
+    fi
+    if [[ "$st" == "empty-st" ]]; then
+        exit 0
+    fi
+    if [[ "$st" == "local" && "$ctype" == "iso" ]]; then
+        echo "Volid                                       Format  Type              Size VMID"
+        echo "local:iso/ubuntu-24.04-live-server-amd64.iso  iso     iso          2700000000"
+    elif [[ "$st" == "local" && "$ctype" == "vztmpl" ]]; then
+        echo "Volid                                       Format  Type              Size VMID"
+        echo "local:vztmpl/debian-12-standard.tar.zst     tzst    vztmpl        130000000"
+    elif [[ "$st" == "local-lvm" && "$ctype" == "images" ]]; then
+        echo "Volid                                       Format  Type              Size VMID"
+        echo "local-lvm:vm-9000-disk-0                    raw     images       2361393152 9000"
+    else
+        echo "storage '${st}' does not support content type '${ctype}'" >&2
+        exit 255
+    fi
 fi
 """
     for name, body in (("qm", fake_qm), ("pvesm", fake_pvesm)):
@@ -627,17 +652,36 @@ def test_pve_template_list_filters_templates_and_omits_secrets(env) -> None:
         "super-secret-password",
     ):
         assert forbidden not in r.stdout
-    assert "pvesm list local --content iso,vztmpl,images" in log
+    assert "pvesm list local --content iso" in log
+    assert "pvesm list local --content vztmpl" in log
+    assert "pvesm list local --content images" in log
+    assert "iso,vztmpl,images" not in log
     assert "pvesm list local-lvm" not in log
     assert "pvesm list nas-bak" not in log
+    assert "local:iso/ubuntu-24.04-live-server-amd64.iso" in r.stdout
+    assert "local:vztmpl/debian-12-standard.tar.zst" in r.stdout
+    assert "does not support content type" not in r.stdout
+    assert r.stdout.count("Volid ") == 1
 
 
 def test_pve_template_list_storage_arg_and_denials(env) -> None:
     _install_template_mocks(env)
     r, log = call(env, "pve-template-list local-lvm")
     assert r.returncode == 0, r.stderr
-    assert "pvesm list local-lvm --content iso,vztmpl,images" in log
-    assert "local-lvm:iso/" in r.stdout
+    assert "pvesm list local-lvm --content iso" in log
+    assert "pvesm list local-lvm --content vztmpl" in log
+    assert "pvesm list local-lvm --content images" in log
+    assert "iso,vztmpl,images" not in log
+    assert "local-lvm:vm-9000-disk-0" in r.stdout
+    assert "does not support content type" not in r.stdout
+
+    r_missing, _ = call(env, "pve-template-list missing-st")
+    assert r_missing.returncode == 0, r_missing.stderr
+    assert "storage 'missing-st' does not exist" in r_missing.stdout
+
+    r_empty, _ = call(env, "pve-template-list empty-st")
+    assert r_empty.returncode == 0, r_empty.stderr
+    assert "(no iso, vztmpl, or images found)" in r_empty.stdout
 
     env["log"].write_text("")
     for bad in ("-bad", "a..b", "a;b", "a/b"):

@@ -548,7 +548,37 @@ case "$subcmd" in
                 while IFS= read -r st; do
                     [[ -z "$st" ]] && continue
                     echo "--- storage: ${st} ---"
-                    pvesm list "$st" --content iso,vztmpl,images 2>&1 || true
+                    # INVARIANT: Proxmox `pvesm list --content` accepts only one content type per call;
+                    # query each type separately so unsupported types on a storage do not abort the rest.
+                    printed_header=0
+                    found_item=0
+                    any_ok=0
+                    last_err=""
+                    for ctype in iso vztmpl images; do
+                        if out=$(pvesm list "$st" --content "$ctype" 2>&1); then
+                            any_ok=1
+                            [[ -n "$out" ]] || continue
+                            while IFS= read -r line; do
+                                [[ -z "$line" ]] && continue
+                                if [[ "$line" == Volid* ]]; then
+                                    if (( ! printed_header )); then
+                                        printf '%s\n' "$line"
+                                        printed_header=1
+                                    fi
+                                    continue
+                                fi
+                                printf '%s\n' "$line"
+                                found_item=1
+                            done <<< "$out"
+                        else
+                            last_err="$out"
+                        fi
+                    done
+                    if (( ! any_ok )) && [[ -n "$last_err" ]]; then
+                        printf '%s\n' "$last_err"
+                    elif (( ! found_item )); then
+                        echo "(no iso, vztmpl, or images found)"
+                    fi
                 done <<< "$storages"
             else
                 echo "(no active directory storages found)"
