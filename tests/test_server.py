@@ -1522,3 +1522,160 @@ def test_stack_deploy_app_and_host_register(ssh, tmp_path) -> None:
     )
     assert "Registered host 'vm-test'" in reg_out
     assert "vm-test" in server.load_hosts(server._DEFAULT_CONFIG)
+
+
+def test_registry_auth_prefers_openbao_over_docker_and_gh(ssh, monkeypatch, tmp_path) -> None:
+    import base64
+    import json
+
+    monkeypatch.delenv("INFRA_AGENT_REGISTRY_AUTH")
+    docker_dir = tmp_path / "docker"
+    docker_dir.mkdir()
+    (docker_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "auths": {
+                    "ghcr.io": {"auth": "bG9jYWw6cGF0"},
+                    "registry.example.internal": {"auth": "b3RoZXI6cGF0"},
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("DOCKER_CONFIG", str(docker_dir))
+
+    async def fake_bao_github(**kwargs):
+        return ("bao-ro-user", "ghp_bao_secret_token_999")
+
+    monkeypatch.setattr(server.ssh, "read_github_ro_credentials", fake_bao_github)
+    run(server.stack_apply("worker", "app", "pull-up"))
+    assert ssh["calls"][-1][-1] == "stack-apply app pull-up with-auth"
+    payload = json.loads(ssh["proc"].stdin_received.decode("utf-8"))
+    expected_ghcr = base64.b64encode(b"bao-ro-user:ghp_bao_secret_token_999").decode("ascii")
+    assert payload["auths"]["ghcr.io"] == {"auth": expected_ghcr}
+    assert payload["auths"]["registry.example.internal"] == {"auth": "b3RoZXI6cGF0"}
+
+
+def test_run_local_git_injects_openbao_header_only_for_github_https(monkeypatch) -> None:
+    import base64
+
+    captured: list[tuple[list[str], dict[str, str]]] = []
+    sample_val = "ghp_openbao_git_ro_secret_12345"
+
+    async def fake_bao_github(**kwargs):
+        return ("x-access-token", sample_val)
+
+    async def fake_exec(*cmd, **kwargs):
+        captured.append((list(cmd), kwargs.get("env") or {}))
+        return FakeProc(b"abc123\tHEAD\n", b"", rc=0)
+
+    monkeypatch.setattr(server.ssh, "read_github_ro_credentials", fake_bao_github)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    # GitHub HTTPS URL gets GIT_CONFIG_* extraheader in child env only.
+    run(server._run_local_git("ls-remote", "--", "https://github.com/org/repo.git", "HEAD"))
+    cmd, env = captured[-1]
+    assert sample_val not in " ".join(cmd)
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    expected_b64 = base64.b64encode(f"x-access-token:{sample_val}".encode()).decode("ascii")
+    assert env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_b64}"
+
+    # Non-GitHub URL skips header injection.
+    run(server._run_local_git("ls-remote", "--", "git@github.com:org/repo.git", "HEAD"))
+    _, ssh_env = captured[-1]
+    assert "GIT_CONFIG_KEY_0" not in ssh_env
+
+    # Error output scrubs injected token even if git somehow echoes it.
+    async def fake_fail(*cmd, **kwargs):
+        return FakeProc(b"", f"fatal: rejected {sample_val}".encode(), rc=128)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_fail)
+    with pytest.raises(RuntimeError, match="REDACTED_TOKEN") as ei:
+        run(server._run_local_git("ls-remote", "--", "https://github.com/org/repo.git", "HEAD"))
+    assert sample_val not in str(ei.value)
+
+
+def test_stack_env_set_from_openbao_blind_pipes_and_guards(ssh, monkeypatch, tmp_path) -> None:
+    sample_val = "bao_prod_secret_do_not_expose_987"
+    fetched_paths: list[str] = []
+
+    class FakeBaoClient:
+        async def read_kv_v2(self, path: str) -> dict[str, object]:
+            fetched_paths.append(path)
+            return {"WHATSAPP_TOKEN": sample_val, "PORT": 3000}
+
+    monkeypatch.setattr(server.openbao, "get_default_client", lambda required=False: FakeBaoClient())
+
+    out = run(server.stack_env_set("worker", "app", bao_path="secret/apps/prod/whatsapp-api"))
+    assert out == "WHATSAPP_TOKEN=[SET]\nPORT=[SET]"
+    assert sample_val not in out
+    assert fetched_paths == ["secret/apps/prod/whatsapp-api"]
+    assert ssh["calls"][-1][-1] == "stack-env-set app"
+    assert ssh["proc"].stdin_received == f"WHATSAPP_TOKEN={sample_val}\nPORT=3000\n".encode()
+
+    # Early fail-closed on sensitive host before touching OpenBao.
+    fetched_paths.clear()
+    with pytest.raises(PolicyError, match="sensitive"):
+        run(server.stack_env_set("vault", "vw", bao_path="secret/apps/prod/vw"))
+    assert fetched_paths == []
+
+    # Mutually exclusive env_file vs bao_path.
+    env_file = tmp_path / "x.env"
+    env_file.write_text("A=1\n", encoding="utf-8")
+    with pytest.raises(PolicyError, match="exactly one"):
+        run(server.stack_env_set("worker", "app"))
+    with pytest.raises(PolicyError, match="exactly one"):
+        run(server.stack_env_set("worker", "app", env_file=str(env_file), bao_path="secret/apps/a"))
+
+    # Invalid OpenBao path raises PolicyError before calling OpenBao.
+    with pytest.raises(PolicyError, match="Invalid OpenBao path"):
+        run(server.stack_env_set("worker", "app", bao_path="secret/../sys/health"))
+    assert fetched_paths == []
+
+    # Missing OpenBao configuration fails closed.
+    monkeypatch.setattr(
+        server.openbao,
+        "get_default_client",
+        lambda required=False: (_ for _ in ()).throw(
+            server.openbao.OpenBaoError("OpenBao is not configured")
+        ),
+    )
+    with pytest.raises(server.openbao.OpenBaoError, match="not configured"):
+        run(server.stack_env_set("worker", "app", bao_path="secret/apps/prod/whatsapp-api"))
+
+
+def test_stack_deploy_app_with_openbao_bao_path(ssh, monkeypatch, tmp_path) -> None:
+    sample_val = "deploy_bao_secret_456"
+
+    class FakeBaoClient:
+        async def read_kv_v2(self, path: str) -> dict[str, object]:
+            assert path == "secret/apps/prod/app"
+            return {"API_SECRET": sample_val}
+
+    monkeypatch.setattr(server.openbao, "get_default_client", lambda required=False: FakeBaoClient())
+    ssh["proc"] = FakeProc(b"ok\n")
+
+    out = run(
+        server.stack_deploy_app(
+            host="worker",
+            stack="app",
+            bao_path="secret/apps/prod/app",
+            action="pull-up",
+            verify=False,
+        )
+    )
+    assert [c[-1] for c in ssh["calls"]] == ["stack-env-set app", "stack-apply app pull-up"]
+    assert "API_SECRET=[SET]" in out
+    assert sample_val not in out
+
+    env_file = tmp_path / "x.env"
+    env_file.write_text("A=1\n", encoding="utf-8")
+    with pytest.raises(PolicyError, match="at most one"):
+        run(
+            server.stack_deploy_app(
+                host="worker",
+                stack="app",
+                env_file=str(env_file),
+                bao_path="secret/apps/prod/app",
+            )
+        )
