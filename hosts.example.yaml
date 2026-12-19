@@ -40,6 +40,8 @@ hosts:
     tier: critical
     allowed_stacks:
       - monitoring
+      - openbao
+      - pve-exporter
     allowed_units:
       - docker
       - ssh

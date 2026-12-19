@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Protocol
 
+from infra_agent_mcp.openbao import read_github_ro_credentials
 from infra_agent_mcp.policy import (
     _DOCKER_AUTH_MAX_BYTES,
     _GIT_BUNDLE_MAX_BYTES,
@@ -184,11 +185,16 @@ async def resolve_workstation_registry_auth(
     cred_cmd_fn: CredCmdFn | None = None,
     max_bytes: int = _DOCKER_AUTH_MAX_BYTES,
 ) -> str | None:
-    """Resolve minimal ephemeral Docker config JSON from workstation credentials, or None."""
+    """Resolve minimal ephemeral Docker config JSON from OpenBao or workstation credentials."""
     if os.environ.get("INFRA_AGENT_REGISTRY_AUTH", "").strip() == "0":
         return None
     runner = cred_cmd_fn or run_local_cred_cmd
     auths = await load_docker_config_auths(cred_cmd_fn=runner)
+    # INVARIANT: Prefer short-lived/centralized OpenBao secret/infra/github/ro over local
+    # workstation Docker config or `gh auth token`; fall back gracefully when unavailable.
+    bao_github = await read_github_ro_credentials()
+    if bao_github is not None:
+        auths["ghcr.io"] = {"auth": encode_basic_auth(*bao_github)}
     if "ghcr.io" not in auths:
         gh_token = await runner(
             ["gh", "auth", "token"], extra_env={"GH_PROMPT_DISABLED": "1"}
@@ -270,14 +276,34 @@ async def run_remote(
     return safe
 
 
+def _inject_git_github_header(env: dict[str, str], username: str, token: str) -> None:
+    """Inject an in-memory HTTP basic-auth extraheader scoped strictly to https://github.com/."""
+    raw_count = env.get("GIT_CONFIG_COUNT", "").strip()
+    try:
+        idx = int(raw_count) if raw_count else 0
+    except ValueError:
+        idx = 0
+    env["GIT_CONFIG_COUNT"] = str(idx + 1)
+    env[f"GIT_CONFIG_KEY_{idx}"] = "http.https://github.com/.extraheader"
+    env[f"GIT_CONFIG_VALUE_{idx}"] = f"AUTHORIZATION: basic {encode_basic_auth(username, token)}"
+
+
 async def run_local_git(*args: str, timeout_s: float | None = None) -> str:
-    """Run git locally with non-interactive auth using workstation credentials."""
+    """Run git locally with non-interactive auth (OpenBao GitHub RO in-memory when applicable)."""
     effective_timeout = _SSH_BUILD_TIMEOUT_S if timeout_s is None else timeout_s
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
     }
+    injected_token = ""
+    # INVARIANT: Only query/inject OpenBao GitHub credentials when targeting github.com over HTTPS,
+    # keeping tokens purely in child process env (never in argv, URLs, or ~/.gitconfig).
+    if any(arg.startswith("https://github.com/") for arg in args):
+        bao_github = await read_github_ro_credentials()
+        if bao_github is not None:
+            username, injected_token = bao_github
+            _inject_git_github_header(env, username, injected_token)
     try:
         proc = await asyncio.create_subprocess_exec(
             "git",
@@ -301,6 +327,8 @@ async def run_local_git(*args: str, timeout_s: float | None = None) -> str:
     stderr = err_b.decode("utf-8", errors="replace")
     if proc.returncode != 0:
         detail = redact_secrets((stderr or stdout).strip())
+        if injected_token:
+            detail = detail.replace(injected_token, "[REDACTED_TOKEN]")
         raise RuntimeError(f"Local git command failed (exit {proc.returncode}): {detail}")
     return stdout
 

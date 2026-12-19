@@ -1224,3 +1224,18 @@ def test_register_generated_host_and_load(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
     with pytest.raises(PolicyError, match="observer"):
         register_generated_host(hosts_yaml, name="vm2", ssh_host="10.0.0.51")
+
+
+def test_validate_bao_secret_path_and_token_redaction() -> None:
+    from infra_agent_mcp.policy import validate_bao_secret_path
+
+    assert validate_bao_secret_path("secret/apps/prod/whatsapp-api") == "secret/apps/prod/whatsapp-api"
+    with pytest.raises(PolicyError, match="Invalid OpenBao path"):
+        validate_bao_secret_path("secret/../sys/seal")
+
+    sample = "service=bao hvs.CAESIFakeOpenBaoToken1234567890 hvb.AAAAABBBBBCCCCCDDDD hvr.1234567890abcdef"
+    redacted = redact_secrets(sample)
+    assert "hvs." not in redacted
+    assert "hvb." not in redacted
+    assert "hvr." not in redacted
+    assert "[REDACTED_TOKEN]" in redacted

@@ -35,6 +35,23 @@ tofu plan -out=main.tfplan
 tofu apply main.tfplan
 ```
 
+### Recommended: OpenBao AppRole wrapper (`scripts/tofu-with-bao.sh`)
+
+To avoid exporting `PROXMOX_VE_API_TOKEN` in shell history, `.env`, or `.tfvars`, use [`scripts/tofu-with-bao.sh`](scripts/tofu-with-bao.sh) with the `opentofu-iac` AppRole (`secret/infra/proxmox/opentofu`):
+
+```bash
+export BAO_ADDR="https://bao.homelab.yegear.dev"   # or https://10.10.10.1:8200 with BAO_CACERT
+export BAO_ROLE_ID="<opentofu-iac-role-id>"
+export BAO_SECRET_ID="<opentofu-iac-secret-id>"
+
+./scripts/tofu-with-bao.sh init
+./scripts/tofu-with-bao.sh plan -out=main.tfplan
+# Review main.tfplan carefully; obtain human approval before applying:
+./scripts/tofu-with-bao.sh apply main.tfplan
+```
+
+The wrapper injects `PROXMOX_VE_ENDPOINT` and `PROXMOX_VE_API_TOKEN` only into the child `tofu` process (stripping `BAO_ROLE_ID` and `BAO_SECRET_ID`), disables HTTP redirects, passes `X-Vault-Token` via `curl --config -`, and revokes the short-lived token on exit.
+
 ## Post-Provision Onboarding (`infra-agent-mcp`)
 
 Cloud-init applies the selected `profile` (`docker` installs Docker + Compose v2 and creates `${stack_root_path}`; `db` and `base` skip Docker), starts `qemu-guest-agent`, optionally configures swap (`swap_mb`) and `ufw` (`ufw_enabled`, `22/tcp` + `allowed_tcp_ports`), and prepares the `ai-agent` user directory. Complete onboarding from the repository root:

@@ -1247,13 +1247,18 @@ def validate_env_content(content: str) -> list[str]:
     return keys
 
 
-def check_stack_env_set(
-    host: HostConfig,
-    stack: str,
-    env_content: str,
-    confirm: bool = False,
-) -> list[str]:
-    """Enforce tier/mode policy, stack allowlist, and .env syntax before stack-env-set."""
+def validate_bao_secret_path(bao_path: str) -> str:
+    """Validate an OpenBao KV v2 secret path and raise PolicyError on malformed input."""
+    from infra_agent_mcp.openbao import validate_bao_path
+
+    try:
+        return validate_bao_path(bao_path)
+    except ValueError as exc:
+        raise PolicyError(str(exc)) from exc
+
+
+def check_stack_env_target(host: HostConfig, stack: str) -> OperationMode:
+    """Fail closed on host tier, operation mode, or stack allowlist before fetching secrets."""
     validate_identifier(stack, "stack")
     mode = _check_writable(host, "stack .env provisioning")
     if host.allowed_stacks and stack not in host.allowed_stacks:
@@ -1261,6 +1266,17 @@ def check_stack_env_set(
         raise PolicyError(
             f"Stack '{stack}' is not in allowed_stacks for host '{host.name}' (allowed: {allowed})."
         )
+    return mode
+
+
+def check_stack_env_set(
+    host: HostConfig,
+    stack: str,
+    env_content: str,
+    confirm: bool = False,
+) -> list[str]:
+    """Enforce tier/mode policy, stack allowlist, and .env syntax before stack-env-set."""
+    mode = check_stack_env_target(host, stack)
     keys = validate_env_content(env_content)
     _require_confirm(
         host,

@@ -103,6 +103,11 @@ deploy/update-all.sh --targets deploy/targets.conf
 | `INFRA_AGENT_AUDIT_LOG` | Path to local metadata-only JSONL audit log (`off`/`0`/`false` disables) | `<hosts_dir>/audit.jsonl` | No |
 | `INFRA_AGENT_CHECK_STATE` | Default state file path for `infra-agent-check` zero-token cron gate | `<hosts_dir>/check_state.json` | No |
 | `INFRA_AGENT_CHECK_COOLDOWN` | Seconds before `infra-agent-check` re-alerts on unchanged active findings | `21600` | No |
+| `BAO_ADDR` | Optional OpenBao HTTPS URL (e.g. `https://bao.homelab.yegear.dev`) for in-memory AppRole secret injection | *(unset)* | No |
+| `BAO_ROLE_ID` | OpenBao AppRole `role_id` (requires `BAO_ADDR` and `BAO_SECRET_ID`) | *(unset)* | No |
+| `BAO_SECRET_ID` | OpenBao AppRole `secret_id` (held strictly in memory; never passed to LLMs) | *(unset)* | No |
+| `BAO_CACERT` | Optional CA bundle path for private OpenBao TLS endpoints (e.g. `https://10.10.10.1:8200`) | *(unset)* | No |
+| `BAO_NAMESPACE` | Optional OpenBao namespace header (`X-Vault-Namespace`) | *(unset)* | No |
 
 ### Host Inventory (`hosts.yaml`)
 
@@ -185,8 +190,8 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `stack_rollback` | Destructive | `host`, `stack`, `confirm=False` | `stack-rollback` (restores `.infra-agent-prev` git HEAD & container image tags and runs `docker compose up -d`; always requires `confirm=True`) |
 | `stack_bootstrap` | Destructive | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` timeout; clones repo, pipes local git bundle max 50 MiB, or writes `docker-compose.yml` via `stdin` max 64 KB, validates, registers in `stacks.conf` + `hosts.generated.yaml`, rolls back on failure) |
 | `stack_discover` | Read-only | `host` | `stack-discover` (discovers stacks from `stacks.conf`, `docker compose ls -a`, and `roots.conf`) |
-| `stack_env_set` | Destructive | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (blind-pipes local `.env` over `stdin` max 64 KB, atomically writes `0600` `.env`, returns only `KEY=[SET]`) |
-| `stack_deploy_app` | Destructive | `host`, `stack`, `root=""`, `source="git"`, `repo_url=""`, `compose_yaml=""`, `branch="main"`, `env_file=""`, `action="up-build"`, `verify=True`, `confirm=False` | Unified 1-call workflow: optional `stack_bootstrap` + optional `stack_env_set` + `stack_apply` + optional `verify` |
+| `stack_env_set` | Destructive | `host`, `stack`, `env_file=""`, `bao_path=""`, `confirm=False` | `stack-env-set` (blind-pipes local `.env` or OpenBao KV v2 `secret/...` over `stdin` max 64 KB, atomically writes `0600` `.env`, returns only `KEY=[SET]`) |
+| `stack_deploy_app` | Destructive | `host`, `stack`, `root=""`, `source="git"`, `repo_url=""`, `compose_yaml=""`, `branch="main"`, `env_file=""`, `bao_path=""`, `action="up-build"`, `verify=True`, `confirm=False` | Unified 1-call workflow: optional `stack_bootstrap` + optional `stack_env_set` (from `env_file` or `bao_path`) + `stack_apply` + optional `verify` |
 | `docker_prune` | Destructive | `host`, `confirm=False` | `docker-prune` (dangling images and build cache only) |
 | `journal_vacuum` | Destructive | `host`, `vacuum_time=""`, `vacuum_size=""`, `confirm=False` | `journal-vacuum` (bounded `--vacuum-time` `1h..8760h`/`1d..365d`/`1w..52w` and/or `--vacuum-size` `10M..102400M`/`1G..100G`) |
 | `os_security_upgrade` | Destructive | `host`, `confirm=False` | `os-security-upgrade` (`180s` timeout; `apt-get update` + `unattended-upgrade -v` security-only upgrade; requires recent `agent-*` snapshot if PVE-backed) |

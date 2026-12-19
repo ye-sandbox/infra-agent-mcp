@@ -17,7 +17,7 @@ from urllib.parse import unquote
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from infra_agent_mcp import ssh
+from infra_agent_mcp import openbao, ssh
 from infra_agent_mcp.audit import (
     AuditStatus,
     record_audit_event,
@@ -49,6 +49,7 @@ from infra_agent_mcp.policy import (
     check_stack_apply,
     check_stack_bootstrap,
     check_stack_env_set,
+    check_stack_env_target,
     check_stack_rollback,
     check_stack_sync,
     check_unit_restart,
@@ -57,6 +58,7 @@ from infra_agent_mcp.policy import (
     redact_secrets,
     register_bootstrapped_stack,
     register_generated_host,
+    validate_bao_secret_path,
     validate_identifier,
     validate_log_grep,
     validate_since,
@@ -925,20 +927,43 @@ def _read_env_file(env_file: str) -> str:
         raise PolicyError("env_file must be valid UTF-8.") from exc
 
 
+async def _resolve_env_content(env_file: str, bao_path: str) -> str:
+    """Resolve .env content from either a local file or an OpenBao KV v2 path (mutually exclusive)."""
+    has_file = bool(env_file.strip())
+    has_bao = bool(bao_path.strip())
+    if has_file == has_bao:
+        raise PolicyError("Provide exactly one of 'env_file' or 'bao_path'.")
+    if has_file:
+        return await asyncio.to_thread(_read_env_file, env_file)
+    clean_path = validate_bao_secret_path(bao_path)
+    client = openbao.get_default_client(required=True)
+    if client is None:
+        raise openbao.OpenBaoError(
+            "OpenBao is not configured (set BAO_ADDR, BAO_ROLE_ID, and BAO_SECRET_ID)."
+        )
+    data = await client.read_kv_v2(clean_path)
+    return openbao.render_env_content(data)
+
+
 @_audited_tool(annotations=_WRITE)
 async def stack_env_set(
     host: str,
     stack: str,
-    env_file: str,
+    env_file: str = "",
+    bao_path: str = "",
     confirm: bool = False,
 ) -> str:
-    """Blind-pipe a local .env file over SSH stdin to <stack_dir>/.env (0600) without returning values.
+    """Blind-pipe a .env file or OpenBao KV v2 secret over SSH stdin to <stack_dir>/.env (0600).
 
-    Designed for `request_secret(delivery="file")` or local `.env` paths; validates `KEY=VALUE`
-    syntax, rejects NUL bytes, enforces the 64 KiB cap, and returns only key names (`KEY=[SET]`).
+    Provide exactly one of:
+    - `env_file`: local `.env` path (e.g. from `request_secret(delivery="file")`)
+    - `bao_path`: OpenBao KV v2 path under `secret/` (e.g. `secret/apps/prod/whatsapp-api`)
+    Validates `KEY=VALUE` syntax, rejects NUL bytes, enforces the 64 KiB cap, and returns only
+    key names (`KEY=[SET]`) without ever exposing secret values to the caller.
     """
     cfg = _get_host(host)
-    content = await asyncio.to_thread(_read_env_file, env_file)
+    check_stack_env_target(cfg, stack)
+    content = await _resolve_env_content(env_file, bao_path)
     keys = check_stack_env_set(cfg, stack, content, confirm=confirm)
     await _run_remote(cfg, f"stack-env-set {stack}", stdin_data=content)
     # INVARIANT: never echo secret values back to the caller; return only validated key names.
@@ -955,6 +980,7 @@ async def stack_deploy_app(
     compose_yaml: str = "",
     branch: str = "main",
     env_file: str = "",
+    bao_path: str = "",
     action: Literal["up", "up-build", "pull-up", "deploy"] = "up-build",
     verify: bool = True,
     confirm: bool = False,
@@ -962,11 +988,13 @@ async def stack_deploy_app(
     """Unified 1-call workflow to bootstrap (optional), set .env (optional), start, and verify an app.
 
     - Provide `root` (+ `source` and `repo_url`/`compose_yaml`) to bootstrap a new stack first.
-    - Provide `env_file` to blind-pipe `.env` before starting containers.
+    - Provide `env_file` or `bao_path` (not both) to blind-pipe `.env` before starting containers.
     - Runs `stack_apply` (`up`, `up-build`, `pull-up`, or `deploy`) and optional post-rollout `verify`.
     """
     cfg = _get_host(host)
     validate_identifier(stack, "stack")
+    if env_file.strip() and bao_path.strip():
+        raise PolicyError("Provide at most one of 'env_file' or 'bao_path', not both.")
     if root:
         check_stack_bootstrap(
             cfg,
@@ -978,9 +1006,14 @@ async def stack_deploy_app(
             confirm=confirm,
             branch=branch,
         )
-    env_content: bytes | None = None
-    if env_file:
+    env_content: str | None = None
+    if env_file.strip():
         env_content = await asyncio.to_thread(_read_env_file, env_file)
+    elif bao_path.strip():
+        validate_bao_secret_path(bao_path)
+        if not root:
+            check_stack_env_target(cfg, stack)
+            env_content = await _resolve_env_content("", bao_path)
 
     sections: list[str] = []
     if root:
@@ -1013,6 +1046,9 @@ async def stack_deploy_app(
         )
         cfg = _get_host(host)
         sections.append(f"[bootstrap]\n{boot_out}")
+        if bao_path.strip():
+            check_stack_env_target(cfg, stack)
+            env_content = await _resolve_env_content("", bao_path)
 
     if env_content is not None:
         keys = check_stack_env_set(cfg, stack, env_content, confirm=confirm)
