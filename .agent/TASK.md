@@ -13,7 +13,9 @@
 
 ## Completed Tasks Log
 
-*(archived to `.agent/ARCHIVE.md` at `v0.2.0`)*
+- `[02.1]` Optional `services` list scoping for `stack_apply`, `stack_sync`, `stack_deploy_app`, remote dispatcher, agent instructions/prompts/skill, docs, and tests (`33f6d4e`).
+
+*(earlier history archived to `.agent/ARCHIVE.md` at `v0.2.0`)*
 
 ---
 
