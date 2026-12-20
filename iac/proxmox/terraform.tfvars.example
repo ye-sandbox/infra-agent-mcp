@@ -7,6 +7,8 @@ proxmox_node          = "pve"
 proxmox_insecure      = false
 datastore_id          = "local-lvm"
 snippets_datastore_id = "local"
+# Set false when uploading cloud-init snippets out-of-band without Proxmox SSH:
+# manage_cloud_init_snippets = false
 image_datastore_id    = "local"
 network_bridge        = "vmbr0"
 

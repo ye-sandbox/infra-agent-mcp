@@ -34,6 +34,12 @@ variable "snippets_datastore_id" {
   default     = "local"
 }
 
+variable "manage_cloud_init_snippets" {
+  description = "Upload cloud-init snippets via bpg/proxmox SSH. Set false when snippets are pre-uploaded out-of-band (for example via infra-agent-mcp host_exec)."
+  type        = bool
+  default     = true
+}
+
 variable "image_datastore_id" {
   description = "Proxmox directory storage ID for downloaded cloud images (content_type = import or iso)."
   type        = string

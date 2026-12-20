@@ -1,12 +1,18 @@
+locals {
+  cloud_init_file_name = {
+    for k, v in var.vms : k => "cloud-init-${v.hostname}-${v.vmid}.yaml"
+  }
+}
+
 resource "proxmox_virtual_environment_file" "cloud_init" {
-  for_each = var.vms
+  for_each = var.manage_cloud_init_snippets ? var.vms : {}
 
   content_type = "snippets"
   datastore_id = var.snippets_datastore_id
   node_name    = var.proxmox_node
 
   source_raw {
-    file_name = "cloud-init-${each.value.hostname}-${each.value.vmid}.yaml"
+    file_name = local.cloud_init_file_name[each.key]
     data = templatefile("${path.module}/cloud-init/docker-host.yaml.tftpl", {
       hostname              = each.value.hostname
       admin_user            = var.admin_user
@@ -70,8 +76,12 @@ resource "proxmox_virtual_environment_vm" "docker_host" {
   }
 
   initialization {
-    datastore_id      = var.datastore_id
-    user_data_file_id = proxmox_virtual_environment_file.cloud_init[each.key].id
+    datastore_id = var.datastore_id
+    user_data_file_id = (
+      var.manage_cloud_init_snippets
+      ? proxmox_virtual_environment_file.cloud_init[each.key].id
+      : "${var.snippets_datastore_id}:snippets/${local.cloud_init_file_name[each.key]}"
+    )
 
     ip_config {
       ipv4 {
@@ -86,10 +96,11 @@ resource "proxmox_virtual_environment_vm" "docker_host" {
   }
 
   # INVARIANT: prevent accidental VM destruction via `tofu destroy` or config edits;
-  # ignore_changes on description preserves operational cards synced via `pve_notes_set`.
+  # ignore_changes on description preserves operational cards synced via `pve_notes_set`;
+  # ignore_changes on clone allows retiring old base templates after full-clone creation.
   lifecycle {
     prevent_destroy = true
-    ignore_changes  = [description]
+    ignore_changes  = [description, clone]
   }
 }
 
