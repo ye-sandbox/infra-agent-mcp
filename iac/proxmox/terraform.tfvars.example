@@ -16,6 +16,8 @@ admin_user = "ops"
 admin_ssh_public_keys = [
   "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithOperatorPublicKey ops@workstation",
 ]
+# Optional OpenBao SSH user CA public key (Phase 2) trusted only for ai-agent:
+# mcp_ssh_ca_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithOpenBaoCAPublicKey openbao-ca"
 stack_root_path = "/opt/stacks"
 
 templates = {

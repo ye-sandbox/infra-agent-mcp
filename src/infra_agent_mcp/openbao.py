@@ -19,9 +19,18 @@ from infra_agent_mcp.redaction import redact_secrets
 
 _DEFAULT_TIMEOUT_S = 10.0
 _DEFAULT_GITHUB_RO_PATH = "secret/infra/github/ro"
+_DEFAULT_SSH_CA_MOUNT = "ssh-client-signer"
+_DEFAULT_SSH_CA_ROLE = "infra-agent-mcp"
+_DEFAULT_SSH_CA_PRINCIPAL = "ai-agent"
 _GITHUB_TOKEN_KEYS = ("token", "pat", "github_token", "password")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BAO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SSH_TTL_RE = re.compile(r"^[1-9][0-9]{0,3}([smh])$")
+_SSH_PUBKEY_RE = re.compile(
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|"
+    r"sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) "
+    r"[A-Za-z0-9+/=]+( [A-Za-z0-9@._:+-]+)*$"
+)
 
 
 class OpenBaoError(RuntimeError):
@@ -75,6 +84,57 @@ def to_kv_v2_data_path(logical_path: str) -> str:
     clean = validate_bao_path(logical_path)
     _, subpath = clean.split("/", 1)
     return f"secret/data/{subpath}"
+
+
+def validate_ssh_ca_mount(raw_mount: str) -> str:
+    """Validate an OpenBao SSH secrets engine mount path (e.g. ``ssh-client-signer``)."""
+    if not isinstance(raw_mount, str):
+        raise ValueError("Invalid SSH CA mount: must be a string.")
+    mount = raw_mount.strip().strip("/")
+    if not mount or mount.startswith("-") or "\x00" in mount or "?" in mount or "#" in mount:
+        raise ValueError(
+            "Invalid SSH CA mount: must be non-empty without query/fragment, NUL, or leading '-'."
+        )
+    if any(ch.isspace() for ch in mount) or "\\" in mount or ".." in mount:
+        raise ValueError("Invalid SSH CA mount: whitespace, backslashes, and '..' are forbidden.")
+    for seg in mount.split("/"):
+        if not _BAO_SEGMENT_RE.match(seg):
+            raise ValueError(f"Invalid SSH CA mount segment '{seg}'.")
+    return mount
+
+
+def validate_ssh_ca_role(raw_role: str) -> str:
+    """Validate a single-segment OpenBao SSH signing role name."""
+    if not isinstance(raw_role, str):
+        raise ValueError("Invalid SSH CA role: must be a string.")
+    role = raw_role.strip()
+    if not role or ".." in role or not _BAO_SEGMENT_RE.match(role):
+        raise ValueError(f"Invalid SSH CA role '{role}'.")
+    return role
+
+
+def parse_ssh_ttl_seconds(raw_ttl: str) -> float:
+    """Validate and convert an SSH certificate TTL string (e.g. ``5m``, ``300s``, ``1h``) to seconds."""
+    if not isinstance(raw_ttl, str):
+        raise ValueError("Invalid SSH CA TTL: must be a string.")
+    ttl = raw_ttl.strip()
+    match = _SSH_TTL_RE.match(ttl)
+    if not match:
+        raise ValueError(f"Invalid SSH CA TTL '{ttl}': expected '<N><s|m|h>' (e.g. '5m').")
+    amount = int(ttl[:-1])
+    unit = match.group(1)
+    multiplier = {"s": 1, "m": 60, "h": 3600}[unit]
+    return float(amount * multiplier)
+
+
+def validate_ssh_public_key(raw_key: str) -> str:
+    """Validate a single-line OpenSSH public key before sending it to OpenBao to sign."""
+    if not isinstance(raw_key, str):
+        raise ValueError("Invalid SSH public key: must be a string.")
+    key = raw_key.rstrip("\r\n")
+    if not key or "\n" in key or "\r" in key or "\x00" in key or not _SSH_PUBKEY_RE.match(key):
+        raise ValueError("Invalid SSH public key: must be a single-line OpenSSH public key.")
+    return key
 
 
 def render_env_content(data: dict[str, object]) -> str:
@@ -148,6 +208,15 @@ class OpenBaoConfig:
             cacert=os.environ.get("BAO_CACERT", "").strip(),
             namespace=os.environ.get("BAO_NAMESPACE", "").strip(),
         )
+
+
+@dataclass(frozen=True)
+class SignedSSHCert:
+    """Signed SSH user certificate returned by OpenBao's ssh-client-signer engine."""
+
+    signed_key: str
+    serial_number: str
+    ttl_s: float
 
 
 @dataclass
@@ -281,20 +350,30 @@ class OpenBaoClient:
                         pass
             return self._login_locked().token
 
+    def _authed_http_json(
+        self,
+        method: str,
+        api_path: str,
+        *,
+        payload: dict[str, object] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Execute an authenticated request, retrying once on HTTP 403 (token expiry/revocation)."""
+        token = self._get_token()
+        try:
+            return self._http_json(method, api_path, token=token, payload=payload)
+        except OpenBaoError as exc:
+            if "HTTP 403" not in str(exc):
+                raise
+            token = self._get_token(force_relogin=True)
+            return self._http_json(method, api_path, token=token, payload=payload)
+
     def read_kv_v2_sync(self, logical_path: str) -> dict[str, object]:
         """Read a KV v2 secret into memory, retrying once on HTTP 403 (token expiry/revocation)."""
         try:
             api_path = to_kv_v2_data_path(logical_path)
         except ValueError as exc:
             raise OpenBaoError(str(exc)) from exc
-        token = self._get_token()
-        try:
-            _, body = self._http_json("GET", api_path, token=token)
-        except OpenBaoError as exc:
-            if "HTTP 403" not in str(exc):
-                raise
-            token = self._get_token(force_relogin=True)
-            _, body = self._http_json("GET", api_path, token=token)
+        _, body = self._authed_http_json("GET", api_path)
         outer = body.get("data")
         inner = outer.get("data") if isinstance(outer, dict) else None
         if not isinstance(inner, dict):
@@ -304,6 +383,70 @@ class OpenBaoClient:
     async def read_kv_v2(self, logical_path: str) -> dict[str, object]:
         """Async wrapper around ``read_kv_v2_sync``."""
         return await asyncio.to_thread(self.read_kv_v2_sync, logical_path)
+
+    def sign_ssh_public_key_sync(
+        self,
+        public_key: str,
+        *,
+        mount: str = _DEFAULT_SSH_CA_MOUNT,
+        role: str = _DEFAULT_SSH_CA_ROLE,
+        valid_principals: str = _DEFAULT_SSH_CA_PRINCIPAL,
+        ttl: str = "5m",
+    ) -> SignedSSHCert:
+        """Sign an ephemeral SSH public key via OpenBao's SSH client-signer secrets engine."""
+        try:
+            clean_mount = validate_ssh_ca_mount(mount)
+            clean_role = validate_ssh_ca_role(role)
+            clean_key = validate_ssh_public_key(public_key)
+            clean_principal = validate_ssh_ca_role(valid_principals)
+            ttl_s = parse_ssh_ttl_seconds(ttl)
+        except ValueError as exc:
+            raise OpenBaoError(str(exc)) from exc
+        api_path = f"{clean_mount}/sign/{clean_role}"
+        payload: dict[str, object] = {
+            "public_key": clean_key,
+            "valid_principals": clean_principal,
+            "ttl": ttl.strip(),
+        }
+        _, body = self._authed_http_json("POST", api_path, payload=payload)
+        data = body.get("data")
+        signed_key = data.get("signed_key") if isinstance(data, dict) else None
+        if (
+            not isinstance(signed_key, str)
+            or "\n" in signed_key.rstrip("\r\n")
+            or "-cert-v01@openssh.com " not in signed_key
+        ):
+            raise OpenBaoError(f"OpenBao SSH sign response at '{api_path}' missing valid signed_key.")
+        serial_raw = data.get("serial_number", "") if isinstance(data, dict) else ""
+        lease_raw = body.get("lease_duration", 0)
+        if isinstance(lease_raw, (int, float)) and lease_raw > 0:
+            effective_ttl = min(ttl_s, float(lease_raw))
+        else:
+            effective_ttl = ttl_s
+        return SignedSSHCert(
+            signed_key=signed_key.rstrip("\r\n") + "\n",
+            serial_number=str(serial_raw),
+            ttl_s=effective_ttl,
+        )
+
+    async def sign_ssh_public_key(
+        self,
+        public_key: str,
+        *,
+        mount: str = _DEFAULT_SSH_CA_MOUNT,
+        role: str = _DEFAULT_SSH_CA_ROLE,
+        valid_principals: str = _DEFAULT_SSH_CA_PRINCIPAL,
+        ttl: str = "5m",
+    ) -> SignedSSHCert:
+        """Async wrapper around ``sign_ssh_public_key_sync``."""
+        return await asyncio.to_thread(
+            self.sign_ssh_public_key_sync,
+            public_key,
+            mount=mount,
+            role=role,
+            valid_principals=valid_principals,
+            ttl=ttl,
+        )
 
 
 _CLIENT_LOCK = threading.Lock()

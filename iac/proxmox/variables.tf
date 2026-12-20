@@ -64,6 +64,21 @@ variable "admin_ssh_public_keys" {
   default     = []
 }
 
+variable "mcp_ssh_ca_public_key" {
+  description = "Optional OpenBao SSH user CA public key trusted solely for ai-agent (via AuthorizedPrincipalsFile). Keep ops outside the CA."
+  type        = string
+  default     = null
+
+  validation {
+    condition = (
+      var.mcp_ssh_ca_public_key == null
+      ? true
+      : can(regex("^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+( [A-Za-z0-9@._:+-]+)*$", trimspace(var.mcp_ssh_ca_public_key)))
+    )
+    error_message = "mcp_ssh_ca_public_key must be null or a single-line OpenSSH public key."
+  }
+}
+
 variable "stack_root_path" {
   description = "Base directory pre-created on new Docker hosts for infra-agent-mcp stack_bootstrap."
   type        = string

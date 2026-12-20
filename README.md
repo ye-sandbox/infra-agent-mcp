@@ -68,6 +68,8 @@ For `stack_bootstrap`, `--roots` pushes `/etc/infra-agent-ctl/roots.conf` (`name
 
 ```bash
 deploy/install-remote.sh admin@host --setup-user ~/path/to/mcp-agent.pub [--readonly]
+# Or trust OpenBao ephemeral SSH CA certificates solely for ai-agent (Phase 2):
+deploy/install-remote.sh admin@host --ca-pubkey ~/path/to/openbao_user_ca.pub [--readonly]
 ```
 
 The resulting `authorized_keys` entry is:
@@ -108,6 +110,10 @@ deploy/update-all.sh --targets deploy/targets.conf
 | `BAO_SECRET_ID` | OpenBao AppRole `secret_id` (held strictly in memory; never passed to LLMs) | *(unset)* | No |
 | `BAO_CACERT` | Optional CA bundle path for private OpenBao TLS endpoints (e.g. `https://10.10.10.1:8200`) | *(unset)* | No |
 | `BAO_NAMESPACE` | Optional OpenBao namespace header (`X-Vault-Namespace`) | *(unset)* | No |
+| `INFRA_AGENT_SSH_CA_ROLE` | Opt-in OpenBao SSH signing role (e.g. `infra-agent-mcp`) enabling ephemeral ED25519 certs instead of static SSH keys | *(unset)* | No |
+| `INFRA_AGENT_SSH_CA_MOUNT` | OpenBao SSH secrets engine mount path when `INFRA_AGENT_SSH_CA_ROLE` is set | `ssh-client-signer` | No |
+| `INFRA_AGENT_SSH_CA_TTL` | Requested SSH certificate TTL (`<N><s\|m\|h>`) | `5m` | No |
+| `INFRA_AGENT_SSH_CA_PRINCIPAL` | Principal requested on signed SSH certificates (restricted by `/etc/ssh/auth_principals/ai-agent`) | `ai-agent` | No |
 
 ### Host Inventory (`hosts.yaml`)
 

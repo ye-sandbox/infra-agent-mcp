@@ -4,7 +4,41 @@ This document captures the proposed architecture for follow-on OpenBao phases be
 
 ## Phase 2: SSH Secrets Engine (Ephemeral CA for `ai-agent`)
 
+**Status:** Implemented in `openbao.py`, `ssh.py`, `deploy/install-remote.sh` (`--ca-pubkey`), and `iac/proxmox/` (`mcp_ssh_ca_public_key`). Opt-in via `INFRA_AGENT_SSH_CA_ROLE`.
+
 **Goal:** Replace static long-lived `ai-agent` SSH private keys on the MCP host with short-lived OpenBao-signed SSH user certificates (`TTL 5m..15m`).
+
+### Admin Setup Runbook (OpenBao)
+
+```bash
+# 1. Enable SSH secrets engine and generate an internal ED25519 CA
+bao secrets enable -path=ssh-client-signer ssh
+bao write ssh-client-signer/config/ca generate_signing_key=true
+
+# 2. Export CA public key (non-secret) for VMs and iac/proxmox/terraform.tfvars
+bao read -field=public_key ssh-client-signer/config/ca > openbao_user_ca.pub
+
+# 3. Create least-privilege signing role for ai-agent only
+bao write ssh-client-signer/roles/infra-agent-mcp -<<'EOF'
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allowed_users": "ai-agent",
+  "default_user": "ai-agent",
+  "ttl": "5m",
+  "max_ttl": "15m",
+  "allowed_extensions": "",
+  "default_critical_options": {
+    "force-command": "sudo -n /usr/local/bin/infra-agent-ctl"
+  }
+}
+EOF
+
+# 4. Append signing permission to the infra-mcp policy (never grant reading KV break-glass keys)
+# path "ssh-client-signer/sign/infra-agent-mcp" {
+#   capabilities = ["update"]
+# }
+```
 
 ### Proposed Architecture
 

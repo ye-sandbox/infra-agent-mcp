@@ -6,12 +6,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 <admin-ssh-target> [stacks-conf-file] [vmids-conf-file] [--roots <roots-conf>] [--repos <repos-conf>] [--deploy-key <privkey-file>] [--setup-user <pubkey-file>] [--readonly]" >&2
+    echo "Usage: $0 <admin-ssh-target> [stacks-conf-file] [vmids-conf-file] [--roots <roots-conf>] [--repos <repos-conf>] [--deploy-key <privkey-file>] [--setup-user <pubkey-file>] [--ca-pubkey <ca-pubkey-file>] [--readonly]" >&2
     exit 1
 }
 
 POSITIONAL=()
 SETUP_KEY_FILE=""
+CA_KEY_FILE=""
 ROOTS_CONF=""
 REPOS_CONF=""
 DEPLOY_KEY_FILE=""
@@ -38,14 +39,19 @@ while [[ $# -gt 0 ]]; do
             SETUP_KEY_FILE="$2"
             shift 2
             ;;
+        --ca-pubkey)
+            [[ $# -ge 2 ]] || usage
+            CA_KEY_FILE="$2"
+            shift 2
+            ;;
         --readonly) READONLY=1; shift ;;
         -*) echo "unknown option: $1" >&2; usage ;;
         *) POSITIONAL+=("$1"); shift ;;
     esac
 done
 [[ ${#POSITIONAL[@]} -ge 1 && ${#POSITIONAL[@]} -le 3 ]] || usage
-if [[ $READONLY -eq 1 && -z "$SETUP_KEY_FILE" ]]; then
-    echo "--readonly requires --setup-user" >&2
+if [[ $READONLY -eq 1 && -z "$SETUP_KEY_FILE" && -z "$CA_KEY_FILE" ]]; then
+    echo "--readonly requires --setup-user or --ca-pubkey" >&2
     exit 1
 fi
 
@@ -108,10 +114,10 @@ read_pubkey() {
 }
 
 # Emits a root-run, idempotent provisioning script on stdout.
-# $1 = public key line, $2 = readonly flag (0|1)
+# $1 = static public key line (optional), $2 = CA public key line (optional), $3 = readonly flag (0|1)
 build_setup_script() {
-    local key="$1" readonly_flag="$2"
-    printf 'set -euo pipefail\nKEY=%q\nREADONLY=%s\n' "$key" "$readonly_flag"
+    local key="$1" ca_key="$2" readonly_flag="$3"
+    printf 'set -euo pipefail\nKEY=%q\nCA_KEY=%q\nREADONLY=%s\n' "$key" "$ca_key" "$readonly_flag"
     printf '%s\n' "cat <<'SUDOERS_EOF' > /etc/sudoers.d/.ai-agent.new"
     cat "${SCRIPT_DIR}/sudoers-ai-agent.example"
     cat <<'REMOTE_EOF'
@@ -127,10 +133,37 @@ fi
 mv /etc/sudoers.d/.ai-agent.new /etc/sudoers.d/ai-agent
 home="$(getent passwd ai-agent | cut -d: -f6)"
 install -d -m 0700 -o ai-agent -g ai-agent "$home/.ssh"
-# Overwrite (not append) so re-runs are idempotent and stale keys are removed.
-printf 'command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty %s\n' "$KEY" > "$home/.ssh/authorized_keys"
-chown ai-agent:ai-agent "$home/.ssh/authorized_keys"
-chmod 0600 "$home/.ssh/authorized_keys"
+if [[ -n "$KEY" ]]; then
+    # Overwrite (not append) so re-runs are idempotent and stale keys are removed.
+    printf 'command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty %s\n' "$KEY" > "$home/.ssh/authorized_keys"
+    chown ai-agent:ai-agent "$home/.ssh/authorized_keys"
+    chmod 0600 "$home/.ssh/authorized_keys"
+fi
+if [[ -n "$CA_KEY" ]]; then
+    install -d -m 0755 -o root -g root /etc/ssh/sshd_config.d /etc/ssh/auth_principals
+    printf '%s\n' "$CA_KEY" > /etc/ssh/openbao_user_ca.pub
+    chmod 0644 /etc/ssh/openbao_user_ca.pub
+    printf '%s\n' "ai-agent" > /etc/ssh/auth_principals/ai-agent
+    chmod 0644 /etc/ssh/auth_principals/ai-agent
+    cat <<'SSHD_CA_EOF' > /etc/ssh/sshd_config.d/90-openbao-ca.conf
+TrustedUserCAKeys /etc/ssh/openbao_user_ca.pub
+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+SSHD_CA_EOF
+    chmod 0644 /etc/ssh/sshd_config.d/90-openbao-ca.conf
+    # INVARIANT: validate sshd config before reloading so a bad drop-in never breaks SSH access.
+    if ! sshd -t; then
+        rm -f /etc/ssh/sshd_config.d/90-openbao-ca.conf
+        echo "sshd -t failed; reverted 90-openbao-ca.conf" >&2
+        exit 1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet ssh; then
+            systemctl reload ssh
+        elif systemctl is-active --quiet sshd; then
+            systemctl reload sshd
+        fi
+    fi
+fi
 if [[ "$READONLY" == 1 ]]; then
     mkdir -p /etc/infra-agent-ctl
     echo readonly > /etc/infra-agent-ctl/mode
@@ -143,6 +176,10 @@ REMOTE_EOF
 PUBKEY=""
 if [[ -n "$SETUP_KEY_FILE" ]]; then
     PUBKEY="$(read_pubkey "$SETUP_KEY_FILE")"
+fi
+CA_PUBKEY=""
+if [[ -n "$CA_KEY_FILE" ]]; then
+    CA_PUBKEY="$(read_pubkey "$CA_KEY_FILE")"
 fi
 
 push_file "$CTL_SRC" /usr/local/bin/infra-agent-ctl 0755
@@ -166,9 +203,9 @@ if [[ -n "$DEPLOY_KEY_FILE" ]]; then
     push_file "$DEPLOY_KEY_FILE" /etc/infra-agent-ctl/git_deploy_key 0600
 fi
 
-if [[ -n "$SETUP_KEY_FILE" ]]; then
-    build_setup_script "$PUBKEY" "$READONLY" | ssh "$TARGET" "sudo bash -s"
-    echo "Provisioned ai-agent user, sudoers and authorized_keys on ${TARGET}."
+if [[ -n "$SETUP_KEY_FILE" || -n "$CA_KEY_FILE" ]]; then
+    build_setup_script "$PUBKEY" "$CA_PUBKEY" "$READONLY" | ssh "$TARGET" "sudo bash -s"
+    echo "Provisioned ai-agent user, sudoers and SSH auth on ${TARGET}."
 fi
 
 echo "Installed /usr/local/bin/infra-agent-ctl on ${TARGET}."

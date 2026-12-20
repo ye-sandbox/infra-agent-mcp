@@ -377,3 +377,109 @@ exit "${TEST_TOFU_RC:-0}"
     )
     assert bad_path_proc.returncode != 0
     assert os.path.exists(TOFU_WRAPPER)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("ssh-client-signer", "ssh-client-signer"),
+        ("/infra/ssh-client-signer/", "infra/ssh-client-signer"),
+    ],
+)
+def test_validate_ssh_ca_mount(raw: str, expected: str) -> None:
+    assert openbao.validate_ssh_ca_mount(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "   ", "../sys", "ssh/../auth", "-mount", "a?b=1", "a#frag", "bad space", "a\\b", "a\x00b"],
+)
+def test_validate_ssh_ca_mount_rejects_invalid(bad: str) -> None:
+    with pytest.raises(ValueError):
+        openbao.validate_ssh_ca_mount(bad)
+
+
+@pytest.mark.parametrize("bad_role", ["", "a/b", "..", "-role", "bad role", "role\x00"])
+def test_validate_ssh_ca_role_rejects_invalid(bad_role: str) -> None:
+    with pytest.raises(ValueError):
+        openbao.validate_ssh_ca_role(bad_role)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("30s", 30.0), ("5m", 300.0), ("1h", 3600.0)],
+)
+def test_parse_ssh_ttl_seconds(raw: str, expected: float) -> None:
+    assert openbao.parse_ssh_ttl_seconds(raw) == expected
+
+
+@pytest.mark.parametrize("bad_ttl", ["", "0m", "5d", "abc", "-5m", "10000s"])
+def test_parse_ssh_ttl_seconds_rejects_invalid(bad_ttl: str) -> None:
+    with pytest.raises(ValueError):
+        openbao.parse_ssh_ttl_seconds(bad_ttl)
+
+
+def test_sign_ssh_public_key_and_403_retry(monkeypatch) -> None:
+    pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestpubkey infra-agent-mcp-ephemeral"
+    signed_cert = "ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAItestcert"
+
+    calls: list[tuple[str, str, str | None, dict[str, object] | None]] = []
+    client = openbao.OpenBaoClient(_make_config())
+    responses: list[object] = [
+        _FakeResponse({"auth": {"client_token": "tok-1", "lease_duration": 100, "renewable": False}}),
+        urllib.error.HTTPError(
+            "https://bao.example.internal/v1/ssh-client-signer/sign/infra-agent-mcp",
+            403,
+            "Forbidden",
+            {},  # type: ignore[arg-type]
+            io.BytesIO(b'{"errors":["denied body-leak"]}'),
+        ),
+        _FakeResponse({"auth": {"client_token": "tok-2", "lease_duration": 100, "renewable": False}}),
+        _FakeResponse(
+            {
+                "lease_duration": 240,
+                "data": {"signed_key": signed_cert + "\n", "serial_number": "12345"},
+            }
+        ),
+    ]
+
+    def fake_open(req, timeout=10.0):
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        calls.append((req.get_method(), req.full_url, req.get_header("X-vault-token"), body))
+        nxt = responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(client._opener, "open", fake_open)
+    cert = asyncio.run(client.sign_ssh_public_key(pubkey, ttl="5m"))
+    assert cert.signed_key == signed_cert + "\n"
+    assert cert.serial_number == "12345"
+    assert cert.ttl_s == 240.0
+    assert calls[1][1].endswith("/v1/ssh-client-signer/sign/infra-agent-mcp")
+    assert calls[3][2] == "tok-2"
+    assert calls[3][3] == {
+        "public_key": pubkey,
+        "valid_principals": "ai-agent",
+        "ttl": "5m",
+    }
+
+
+def test_sign_ssh_public_key_rejects_bad_response_and_bad_key(monkeypatch) -> None:
+    pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestpubkey mcp"
+    client = openbao.OpenBaoClient(_make_config())
+
+    with pytest.raises(openbao.OpenBaoError, match="single-line OpenSSH"):
+        client.sign_ssh_public_key_sync(pubkey + "\nextra-line")
+
+    responses: list[object] = [
+        _FakeResponse({"auth": {"client_token": "tok-1", "lease_duration": 100, "renewable": False}}),
+        _FakeResponse({"data": {"signed_key": "not-a-cert"}}),
+    ]
+
+    def fake_open(req, timeout=10.0):
+        return responses.pop(0)
+
+    monkeypatch.setattr(client._opener, "open", fake_open)
+    with pytest.raises(openbao.OpenBaoError, match="missing valid signed_key"):
+        client.sign_ssh_public_key_sync(pubkey)

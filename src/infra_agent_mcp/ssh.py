@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import json
 import os
 import re
+import shutil
 import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from infra_agent_mcp.openbao import read_github_ro_credentials
+from infra_agent_mcp.openbao import (
+    _DEFAULT_SSH_CA_MOUNT,
+    _DEFAULT_SSH_CA_PRINCIPAL,
+    OpenBaoClient,
+    OpenBaoError,
+    get_default_client,
+    read_github_ro_credentials,
+)
 from infra_agent_mcp.policy import (
     _DOCKER_AUTH_MAX_BYTES,
     _GIT_BUNDLE_MAX_BYTES,
@@ -33,6 +44,166 @@ _REGISTRY_AUTH_ERROR_RE = re.compile(
 )
 _CRED_HELPER_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 _CRED_TIMEOUT_S = 5.0
+_DEFAULT_SSH_CA_TTL = "5m"
+
+
+@dataclass
+class _EphemeralSSHCert:
+    tmpdir: Path
+    key_path: Path
+    cert_path: Path
+    expires_at: float
+    ttl_s: float
+    cache_key: tuple[str, str, str, str]
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+
+_SSH_CA_CERT: _EphemeralSSHCert | None = None
+_SSH_CA_LOCK: asyncio.Lock | None = None
+
+
+def _get_ssh_ca_lock() -> asyncio.Lock:
+    global _SSH_CA_LOCK
+    if _SSH_CA_LOCK is None:
+        _SSH_CA_LOCK = asyncio.Lock()
+    return _SSH_CA_LOCK
+
+
+def reset_ssh_ca_cache() -> None:
+    """Wipe and clear any cached ephemeral SSH keypair/certificate."""
+    global _SSH_CA_CERT, _SSH_CA_LOCK
+    if _SSH_CA_CERT is not None:
+        _SSH_CA_CERT.cleanup()
+        _SSH_CA_CERT = None
+    _SSH_CA_LOCK = None
+
+
+atexit.register(reset_ssh_ca_cache)
+
+
+def _create_ephemeral_ssh_dir() -> Path:
+    shm = Path("/dev/shm")  # noqa: S108 - tmpfs keeps ephemeral keys off persistent disk; mkdtemp sets 0700
+    base = str(shm) if shm.is_dir() and os.access(shm, os.W_OK) else None
+    tmpdir = Path(tempfile.mkdtemp(prefix="infra-agent-ssh-", dir=base))
+    os.chmod(tmpdir, 0o700)
+    return tmpdir
+
+
+def _write_private_file(path: Path, content: str) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _cert_needs_refresh(cert: _EphemeralSSHCert) -> bool:
+    skew = min(60.0, max(5.0, cert.ttl_s * 0.2))
+    return time.monotonic() >= (cert.expires_at - skew)
+
+
+async def get_ssh_ca_identity_args(
+    *,
+    client: OpenBaoClient | None = None,
+) -> list[str]:
+    """Return ssh flags for an ephemeral OpenBao-signed cert when INFRA_AGENT_SSH_CA_ROLE is set."""
+    global _SSH_CA_CERT
+    role = os.environ.get("INFRA_AGENT_SSH_CA_ROLE", "").strip()
+    if not role:
+        return []
+    mount = os.environ.get("INFRA_AGENT_SSH_CA_MOUNT", _DEFAULT_SSH_CA_MOUNT).strip() or _DEFAULT_SSH_CA_MOUNT
+    ttl = os.environ.get("INFRA_AGENT_SSH_CA_TTL", _DEFAULT_SSH_CA_TTL).strip() or _DEFAULT_SSH_CA_TTL
+    principal = (
+        os.environ.get("INFRA_AGENT_SSH_CA_PRINCIPAL", _DEFAULT_SSH_CA_PRINCIPAL).strip()
+        or _DEFAULT_SSH_CA_PRINCIPAL
+    )
+    cache_key = (mount, role, principal, ttl)
+    async with _get_ssh_ca_lock():
+        existing = _SSH_CA_CERT
+        if (
+            existing is not None
+            and existing.cache_key == cache_key
+            and not _cert_needs_refresh(existing)
+            and existing.key_path.is_file()
+            and existing.cert_path.is_file()
+        ):
+            return [
+                "-i",
+                str(existing.key_path),
+                "-o",
+                f"CertificateFile={existing.cert_path}",
+                "-o",
+                "IdentitiesOnly=yes",
+            ]
+        if existing is not None:
+            existing.cleanup()
+            _SSH_CA_CERT = None
+
+        active_client = client if client is not None else get_default_client(required=True)
+        if active_client is None:
+            raise OpenBaoError("OpenBao client is required for ephemeral SSH CA signing.")
+        tmpdir = _create_ephemeral_ssh_dir()
+        key_path = tmpdir / "id_ed25519"
+        pub_path = tmpdir / "id_ed25519.pub"
+        cert_path = tmpdir / "id_ed25519-cert.pub"
+        try:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ssh-keygen",
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    "infra-agent-mcp-ephemeral",
+                    "-f",
+                    str(key_path),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "'ssh-keygen' executable not found on the MCP server host; install openssh-client."
+                ) from exc
+            _, err_b = await asyncio.wait_for(proc.communicate(), timeout=_CRED_TIMEOUT_S)
+            if proc.returncode != 0:
+                detail = err_b.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Failed to generate ephemeral SSH key: {redact_secrets(detail)}")
+            os.chmod(key_path, 0o600)
+            pubkey = pub_path.read_text(encoding="utf-8").strip()
+            # INVARIANT: Only the ephemeral public key is sent to OpenBao; private key stays in tmpfs.
+            signed = await active_client.sign_ssh_public_key(
+                pubkey,
+                mount=mount,
+                role=role,
+                valid_principals=principal,
+                ttl=ttl,
+            )
+            _write_private_file(cert_path, signed.signed_key)
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+
+        _SSH_CA_CERT = _EphemeralSSHCert(
+            tmpdir=tmpdir,
+            key_path=key_path,
+            cert_path=cert_path,
+            expires_at=time.monotonic() + signed.ttl_s,
+            ttl_s=signed.ttl_s,
+            cache_key=cache_key,
+        )
+        return [
+            "-i",
+            str(key_path),
+            "-o",
+            f"CertificateFile={cert_path}",
+            "-o",
+            "IdentitiesOnly=yes",
+        ]
 
 
 class CredCmdFn(Protocol):
@@ -222,6 +393,7 @@ async def run_remote(
     """Execute a ForceCommand-restricted command on host over hardened SSH."""
     effective_timeout = _SSH_TIMEOUT_S if timeout_s is None else timeout_s
     # INVARIANT: BatchMode=yes and ClearAllForwardings=yes prevent interactive prompts and tunneling.
+    ca_args = await get_ssh_ca_identity_args()
     cmd = [
         "ssh",
         "-T",
@@ -235,6 +407,7 @@ async def run_remote(
         "ServerAliveInterval=15",
         "-o",
         "ServerAliveCountMax=2",
+        *ca_args,
         host.ssh_host,
         remote_cmd,
     ]

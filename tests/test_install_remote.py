@@ -60,7 +60,28 @@ def test_readonly_flag(env) -> None:
 
 def test_readonly_requires_setup_user(env) -> None:
     r, _ = run(env, "admin@h", "--readonly")
-    assert r.returncode != 0 and "requires --setup-user" in r.stderr
+    assert r.returncode != 0 and "requires --setup-user or --ca-pubkey" in r.stderr
+
+
+def test_ca_pubkey_standalone_and_readonly(env) -> None:
+    ca_file = keyfile(env, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestca openbao-ca\n")
+    r, log = run(env, "admin@h", "--ca-pubkey", ca_file, "--readonly")
+    assert r.returncode == 0, r.stderr
+    assert "ssh admin@h sudo bash -s" in log
+    assert "TrustedUserCAKeys /etc/ssh/openbao_user_ca.pub" in log
+    assert "AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u" in log
+    assert "/etc/ssh/auth_principals/ai-agent" in log
+    assert "sshd -t" in log
+    assert "AAAAC3NzaC1lZDI1NTE5AAAAItestca" in log
+    assert "READONLY=1" in log
+    assert "authorized_keys" not in log or 'if [[ -n "$KEY" ]]; then' in log
+
+
+def test_bad_ca_pubkey_rejected_before_any_ssh(env) -> None:
+    bad_ca = keyfile(env, "not-a-valid-ca-key\n")
+    r, log = run(env, "admin@h", "--ca-pubkey", bad_ca)
+    assert r.returncode != 0
+    assert log == ""
 
 
 @pytest.mark.parametrize(

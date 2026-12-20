@@ -17,6 +17,7 @@ resource "proxmox_virtual_environment_file" "cloud_init" {
       hostname              = each.value.hostname
       admin_user            = var.admin_user
       admin_ssh_public_keys = var.admin_ssh_public_keys
+      mcp_ssh_ca_public_key = var.mcp_ssh_ca_public_key != null ? trimspace(var.mcp_ssh_ca_public_key) : ""
       stack_root_path       = var.stack_root_path
       profile               = each.value.profile
       ufw_enabled           = each.value.ufw_enabled

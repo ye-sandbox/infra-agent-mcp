@@ -39,6 +39,24 @@ write_files:
       provisioned_by=iac/proxmox
       profile=${profile}
       stack_root=${stack_root_path}
+%{ if mcp_ssh_ca_public_key != "" ~}
+  - path: /etc/ssh/openbao_user_ca.pub
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ${mcp_ssh_ca_public_key}
+  - path: /etc/ssh/auth_principals/ai-agent
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ai-agent
+  - path: /etc/ssh/sshd_config.d/90-openbao-ca.conf
+    permissions: "0644"
+    owner: root:root
+    content: |
+      TrustedUserCAKeys /etc/ssh/openbao_user_ca.pub
+      AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+%{ endif ~}
 
 runcmd:
   - [systemctl, enable, --now, qemu-guest-agent]
@@ -47,6 +65,18 @@ runcmd:
   - [mkdir, -p, /home/ai-agent/.ssh]
   - [chown, -R, "ai-agent:ai-agent", /home/ai-agent/.ssh]
   - [chmod, "0700", /home/ai-agent/.ssh]
+%{ if mcp_ssh_ca_public_key != "" ~}
+  - |
+    if sshd -t; then
+      if systemctl is-active --quiet ssh; then
+        systemctl reload ssh
+      elif systemctl is-active --quiet sshd; then
+        systemctl reload sshd
+      fi
+    else
+      rm -f /etc/ssh/sshd_config.d/90-openbao-ca.conf
+    fi
+%{ endif ~}
 %{ if swap_mb > 0 ~}
   - |
     if [ ! -f /swapfile ]; then

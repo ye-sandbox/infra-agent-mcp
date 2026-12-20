@@ -13,6 +13,7 @@
 
 ## Completed Tasks Log
 
+- `[02.3]` OpenBao ephemeral SSH CA integration (`openbao.py` `sign_ssh_public_key`, `ssh.py` opt-in `INFRA_AGENT_SSH_CA_ROLE` tmpfs certs, `deploy/install-remote.sh --ca-pubkey`, `iac/proxmox/` `mcp_ssh_ca_public_key`, docs, ADR, and tests).
 - `[02.2]` Detached async build jobs (`async_job=True` + `stack_job_status`), `docker compose build` / `up -d --no-build` separation, `stack_plan` multi-service hint, policy/parity tests, docs, and ADR (`095bde5`).
 - `[02.1]` Optional `services` list scoping for `stack_apply`, `stack_sync`, `stack_deploy_app`, remote dispatcher, agent instructions/prompts/skill, docs, and tests (`33f6d4e`).
 
