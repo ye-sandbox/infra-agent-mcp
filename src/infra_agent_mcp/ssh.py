@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol
 
 from infra_agent_mcp.openbao import (
+    _DEFAULT_GITHUB_RO_PATH,
     _DEFAULT_SSH_CA_MOUNT,
     _DEFAULT_SSH_CA_PRINCIPAL,
     OpenBaoClient,
@@ -40,6 +41,11 @@ _VERIFY_STACK_ACTIONS = ("up", "restart", "pull-up", "up-build", "deploy")
 _SNAPSHOT_PVE_GUEST_ACTIONS = ("stop", "reboot")
 _REGISTRY_AUTH_ERROR_RE = re.compile(
     r"unauthorized|authentication required|denied|pull access denied",
+    re.IGNORECASE,
+)
+_GITHUB_AUTH_ERROR_RE = re.compile(
+    r"error: 40[13]\b|authentication failed|write access to repository not granted|"
+    r"bad credentials|repository not found",
     re.IGNORECASE,
 )
 _CRED_HELPER_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
@@ -502,6 +508,15 @@ async def run_local_git(*args: str, timeout_s: float | None = None) -> str:
         detail = redact_secrets((stderr or stdout).strip())
         if injected_token:
             detail = detail.replace(injected_token, "[REDACTED_TOKEN]")
+            # INVARIANT: Name the OpenBao credential source on auth errors without exposing its
+            # value or falling back silently, so operators know workstation git auth was overridden.
+            if _GITHUB_AUTH_ERROR_RE.search(detail):
+                detail = (
+                    f"{detail} [auth source: OpenBao '{_DEFAULT_GITHUB_RO_PATH}' — "
+                    "verify token expiration, org resource owner, and 'Contents: Read-only' "
+                    "repo access in OpenBao; workstation git credentials are not used as "
+                    "fallback when this secret is set.]"
+                )
         raise RuntimeError(f"Local git command failed (exit {proc.returncode}): {detail}")
     return stdout
 

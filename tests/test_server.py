@@ -1680,6 +1680,50 @@ def test_run_local_git_injects_openbao_header_only_for_github_https(monkeypatch)
     assert sample_val not in str(ei.value)
 
 
+def test_run_local_git_openbao_403_names_credential_source(monkeypatch, tmp_path) -> None:
+    sample_val = "ghp_openbao_git_ro_403_secret_98765"
+    clone_dest = str(tmp_path / "repo.git")
+
+    async def fake_bao_github(**kwargs):
+        return ("x-access-token", sample_val)
+
+    async def fake_403(*cmd, **kwargs):
+        stderr = (
+            "remote: Write access to repository not granted.\n"
+            "fatal: unable to access 'https://github.com/org/repo.git/': "
+            "The requested URL returned error: 403\n"
+        )
+        return FakeProc(b"", stderr.encode(), rc=128)
+
+    monkeypatch.setattr(server.ssh, "read_github_ro_credentials", fake_bao_github)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_403)
+    with pytest.raises(RuntimeError) as ei:
+        run(server._run_local_git("clone", "--bare", "--", "https://github.com/org/repo.git", clone_dest))
+    msg = str(ei.value)
+    assert "OpenBao 'secret/infra/github/ro'" in msg
+    assert "not used as fallback" in msg
+    assert sample_val not in msg
+
+    # Non-auth error does not emit the OpenBao auth hint.
+    async def fake_non_auth(*cmd, **kwargs):
+        return FakeProc(b"", b"fatal: Remote branch missing not found in upstream origin\n", rc=128)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_non_auth)
+    with pytest.raises(RuntimeError) as ei_non_auth:
+        run(server._run_local_git("clone", "--bare", "--", "https://github.com/org/repo.git", clone_dest))
+    assert "secret/infra/github/ro" not in str(ei_non_auth.value)
+
+    # Without OpenBao credentials, 403 does not blame OpenBao.
+    async def fake_no_bao(**kwargs):
+        return None
+
+    monkeypatch.setattr(server.ssh, "read_github_ro_credentials", fake_no_bao)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_403)
+    with pytest.raises(RuntimeError) as ei_local:
+        run(server._run_local_git("clone", "--bare", "--", "https://github.com/org/repo.git", clone_dest))
+    assert "secret/infra/github/ro" not in str(ei_local.value)
+
+
 def test_stack_env_set_from_openbao_blind_pipes_and_guards(ssh, monkeypatch, tmp_path) -> None:
     sample_val = "bao_prod_secret_do_not_expose_987"
     fetched_paths: list[str] = []
