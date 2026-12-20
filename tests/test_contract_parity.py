@@ -59,6 +59,7 @@ def test_byte_cap_constants_parity() -> None:
         "HOST_EXEC_MAX_BYTES": (policy._HOST_EXEC_MAX_BYTES, 16_384),
         "HOST_EXEC_TIMEOUT_MAX": (policy._HOST_EXEC_TIMEOUT_MAX, 180),
         "MAX_COMPOSE_SERVICES": (policy._MAX_COMPOSE_SERVICES, 32),
+        "MAX_STORED_JOBS": (policy._MAX_STORED_JOBS, 50),
     }
     for bash_name, (py_val, canonical) in expected_caps.items():
         bash_val = _bash_int_var(bash_name)
@@ -98,6 +99,30 @@ def test_regex_patterns_parity_in_source() -> None:
 
     assert policy._ENV_KEY_RE.pattern == r"^[A-Za-z_][A-Za-z0-9_]*$"
     assert r"^[A-Za-z_][A-Za-z0-9_]*$" in CTL_TEXT
+
+    assert policy._JOB_ID_RE.pattern == r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$"
+    assert r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$" in CTL_TEXT
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("job-20261220T175000Z-a1b2c3", True),
+        ("abcdef12", True),
+        ("a" * 64, True),
+        ("a" * 65, False),
+        ("abc1234", False),
+        ("-job12345", False),
+        ("job.12345", False),
+        ("job/12345", False),
+        ("job..1234", False),
+        ("job 12345", False),
+        ("", False),
+    ],
+)
+def test_validate_job_id_parity(value: str, expected: bool) -> None:
+    assert _python_accepts(policy.validate_job_id, value) is expected
+    assert _run_bash_validator("validate_job_id", value) is expected
 
 
 @pytest.mark.parametrize(

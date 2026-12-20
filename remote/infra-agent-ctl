@@ -26,6 +26,10 @@ HOST_EXEC_MAX_BYTES=16384
 HOST_EXEC_TIMEOUT_MAX=180
 # INVARIANT: cap must stay identical to _MAX_COMPOSE_SERVICES in policy.py.
 MAX_COMPOSE_SERVICES=32
+# INVARIANT: jobs directory lives outside stacks so git status stays clean;
+# MAX_STORED_JOBS caps retained finished job records/logs.
+JOBS_DIR="/var/lib/infra-agent-ctl/jobs"
+MAX_STORED_JOBS=50
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -214,6 +218,217 @@ git_in_stack() {
     else
         git -C "$dir" -c "safe.directory=${dir}" "$@"
     fi
+}
+
+# INVARIANT: must stay identical to _JOB_ID_RE / validate_job_id() in policy.py;
+# forbids leading '-', '.', and path separators so job files stay strictly inside JOBS_DIR.
+validate_job_id() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$ ]]; then
+        fail "invalid job_id: $val"
+    fi
+}
+
+ensure_jobs_dir() {
+    mkdir -p "$JOBS_DIR"
+    chmod 0700 "$JOBS_DIR"
+}
+
+job_pid_alive() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
+read_job_field() {
+    local file="$1"
+    local key="$2"
+    awk -F= -v k="$key" '$1 == k {print substr($0, length(k) + 2); exit}' "$file" 2>/dev/null || true
+}
+
+write_job_done() {
+    local done_file="$1"
+    local status="$2"
+    local finished_at="$3"
+    local exit_code="$4"
+    local tmp_done="${done_file}.tmp.$$"
+    {
+        printf 'STATUS=%s\n' "$status"
+        printf 'FINISHED_AT=%s\n' "$finished_at"
+        printf 'EXIT_CODE=%s\n' "$exit_code"
+    } > "$tmp_done"
+    chmod 0600 "$tmp_done"
+    mv -f "$tmp_done" "$done_file"
+}
+
+generate_job_id() {
+    printf 'job-%s-%04x%04x%04x' "$(date -u +%Y%m%dT%H%M%SZ)" "$RANDOM" "$RANDOM" "$RANDOM"
+}
+
+check_no_active_stack_job() {
+    local target_stack="$1"
+    local meta base done_file pid_file j_stack j_pid j_id
+    for meta in "$JOBS_DIR"/*.meta; do
+        [[ -f "$meta" ]] || continue
+        j_stack=$(read_job_field "$meta" "STACK")
+        [[ "$j_stack" == "$target_stack" ]] || continue
+        base="${meta%.meta}"
+        done_file="${base}.done"
+        [[ -f "$done_file" ]] && continue
+        pid_file="${base}.pid"
+        j_pid=""
+        [[ -f "$pid_file" ]] && j_pid=$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)
+        j_id=$(read_job_field "$meta" "JOB_ID")
+        if job_pid_alive "$j_pid"; then
+            fail "stack '${target_stack}' already has running job '${j_id}' (pid=${j_pid}); check status with stack_job_status"
+        fi
+        # Reconcile stale unfinished job whose worker process exited unexpectedly.
+        write_job_done "$done_file" "failed" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "1"
+    done
+}
+
+gc_finished_jobs() {
+    local count=0
+    local meta base done_file pid_file j_pid
+    while IFS= read -r meta; do
+        [[ -f "$meta" ]] || continue
+        base="${meta%.meta}"
+        done_file="${base}.done"
+        if [[ ! -f "$done_file" ]]; then
+            pid_file="${base}.pid"
+            j_pid=""
+            [[ -f "$pid_file" ]] && j_pid=$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)
+            if job_pid_alive "$j_pid"; then
+                continue
+            fi
+        fi
+        count=$((count + 1))
+        if (( count > MAX_STORED_JOBS )); then
+            rm -f "${base}.meta" "${base}.pid" "${base}.done" "${base}.log" "${base}.sh"
+        fi
+    done < <(ls -1t "$JOBS_DIR"/*.meta 2>/dev/null || true)
+}
+
+# Spawn a detached build/recreate job so long Docker builds never hit MCP/SSH timeouts.
+# Uses separate immutable .meta, parent-written .pid, and child-written .done files to avoid races.
+spawn_compose_build_job() {
+    local stack="$1"
+    local stack_dir="$2"
+    local action="$3"
+    shift 3
+    local svcs=("$@")
+    ensure_jobs_dir
+
+    local lock_file="${JOBS_DIR}/.stack-${stack}.lock"
+    exec 9>"$lock_file"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 || fail "another job is being scheduled for stack '${stack}'; retry shortly"
+    fi
+    check_no_active_stack_job "$stack"
+
+    local job_id
+    job_id=$(generate_job_id)
+    validate_job_id "$job_id"
+
+    local meta_file="${JOBS_DIR}/${job_id}.meta"
+    local pid_file="${JOBS_DIR}/${job_id}.pid"
+    local done_file="${JOBS_DIR}/${job_id}.done"
+    local log_file="${JOBS_DIR}/${job_id}.log"
+    local runner_file="${JOBS_DIR}/${job_id}.sh"
+    local started_at
+    started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    local svcs_csv=""
+    if (( ${#svcs[@]} > 0 )); then
+        svcs_csv=$(IFS=,; printf '%s' "${svcs[*]}")
+    fi
+
+    local svcs_quoted=""
+    local s
+    for s in ${svcs[@]+"${svcs[@]}"}; do
+        printf -v svcs_quoted '%s %q' "$svcs_quoted" "$s"
+    done
+
+    local q_stack_dir q_done q_stack q_action q_started
+    printf -v q_stack_dir '%q' "$stack_dir"
+    printf -v q_done '%q' "$done_file"
+    printf -v q_stack '%q' "$stack"
+    printf -v q_action '%q' "$action"
+    printf -v q_started '%q' "$started_at"
+
+    local tmp_meta="${meta_file}.tmp.$$"
+    {
+        printf 'JOB_ID=%s\n' "$job_id"
+        printf 'STACK=%s\n' "$stack"
+        printf 'ACTION=%s\n' "$action"
+        printf 'SERVICES=%s\n' "$svcs_csv"
+        printf 'STARTED_AT=%s\n' "$started_at"
+    } > "$tmp_meta"
+    chmod 0600 "$tmp_meta"
+    mv -f "$tmp_meta" "$meta_file"
+
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'set -euo pipefail\n'
+        printf 'DONE_FILE=%s\n' "$q_done"
+        cat <<'EOF'
+finish() {
+    local rc=$?
+    local status="succeeded"
+    (( rc == 0 )) || status="failed"
+    local finished_at
+    finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    local tmp_done="${DONE_FILE}.tmp.$$"
+    {
+        printf 'STATUS=%s\n' "$status"
+        printf 'FINISHED_AT=%s\n' "$finished_at"
+        printf 'EXIT_CODE=%s\n' "$rc"
+    } > "$tmp_done"
+    chmod 0600 "$tmp_done"
+    mv -f "$tmp_done" "$DONE_FILE"
+}
+trap finish EXIT
+EOF
+        printf 'cd %s\n' "$q_stack_dir"
+        printf 'echo "[job] started %s (%s) at %s"\n' "$q_stack" "$q_action" "$q_started"
+        # INVARIANT: separate build from recreate so a build failure never leaves containers half-recreated.
+        printf 'docker compose build%s\n' "$svcs_quoted"
+        if [[ "$action" != "build" ]]; then
+            printf 'docker compose up -d --no-build%s\n' "$svcs_quoted"
+            printf 'docker compose ps\n'
+        fi
+        printf 'echo "[job] finished ok"\n'
+    } > "$runner_file"
+    chmod 0700 "$runner_file"
+    : > "$log_file"
+    chmod 0600 "$log_file"
+
+    # INVARIANT: close fd 9 and stdin and detach session so ForceCommand returns immediately
+    # and SSH disconnect cannot send SIGHUP to the build process.
+    local child_pid
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup bash "$runner_file" </dev/null >>"$log_file" 2>&1 9>&- &
+        child_pid=$!
+    else
+        nohup bash "$runner_file" </dev/null >>"$log_file" 2>&1 9>&- &
+        child_pid=$!
+    fi
+    disown "$child_pid" 2>/dev/null || true
+
+    local tmp_pid="${pid_file}.tmp.$$"
+    printf '%s\n' "$child_pid" > "$tmp_pid"
+    chmod 0600 "$tmp_pid"
+    mv -f "$tmp_pid" "$pid_file"
+
+    gc_finished_jobs
+    exec 9>&-
+
+    printf 'JOB_ID=%s\n' "$job_id"
+    printf 'STACK=%s\n' "$stack"
+    printf 'ACTION=%s\n' "$action"
+    printf 'SERVICES=%s\n' "${svcs_csv:-all}"
+    printf 'STATUS=running\n'
+    printf 'PID=%s\n' "$child_pid"
+    printf 'STARTED_AT=%s\n' "$started_at"
+    printf 'NEXT=call stack_job_status(host, job_id="%s") to monitor progress\n' "$job_id"
 }
 
 # INVARIANT: bounds must stay identical to _VMID_MIN/_VMID_MAX in policy.py.
@@ -815,6 +1030,10 @@ case "$subcmd" in
         fi
         docker compose config --quiet && echo "compose config: OK"
         docker compose ps
+        svc_list=$(docker compose config --services 2>/dev/null | paste -sd, - || true)
+        if [[ "$svc_list" == *,* ]]; then
+            echo "hint: multi-service stack (${svc_list}) — inspect git diff --stat and pass services=[...] to stack_sync/stack_apply when only specific services changed"
+        fi
         ;;
 
     stack-updates)
@@ -1112,9 +1331,61 @@ case "$subcmd" in
         fi
         ;;
 
+    stack-job-status)
+        [[ ${#args[@]} -eq 3 ]] || fail "usage: stack-job-status <job_id> <lines>"
+        job_id="${args[1]}"
+        validate_job_id "$job_id"
+        validate_uint "${args[2]}" 500
+        meta_file="${JOBS_DIR}/${job_id}.meta"
+        [[ -f "$meta_file" ]] || fail "job '${job_id}' not found"
+        done_file="${JOBS_DIR}/${job_id}.done"
+        pid_file="${JOBS_DIR}/${job_id}.pid"
+        log_file="${JOBS_DIR}/${job_id}.log"
+
+        j_stack=$(read_job_field "$meta_file" "STACK")
+        j_action=$(read_job_field "$meta_file" "ACTION")
+        j_svcs=$(read_job_field "$meta_file" "SERVICES")
+        j_started=$(read_job_field "$meta_file" "STARTED_AT")
+        j_pid=""
+        [[ -f "$pid_file" ]] && j_pid=$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)
+
+        j_status="running"
+        j_finished=""
+        j_exit=""
+        if [[ -f "$done_file" ]]; then
+            j_status=$(read_job_field "$done_file" "STATUS")
+            j_finished=$(read_job_field "$done_file" "FINISHED_AT")
+            j_exit=$(read_job_field "$done_file" "EXIT_CODE")
+        elif ! job_pid_alive "$j_pid"; then
+            j_status="failed"
+            j_exit="1"
+            j_finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            # INVARIANT: never write reconciliation state when remote mode is readonly.
+            if [[ ! -f "$MODE_FILE" ]] || [[ "$(tr -d '[:space:]' < "$MODE_FILE")" != "readonly" ]]; then
+                write_job_done "$done_file" "$j_status" "$j_finished" "$j_exit"
+            fi
+        fi
+
+        printf 'JOB_ID=%s\n' "$job_id"
+        printf 'STACK=%s\n' "$j_stack"
+        printf 'ACTION=%s\n' "$j_action"
+        printf 'SERVICES=%s\n' "${j_svcs:-all}"
+        printf 'STATUS=%s\n' "$j_status"
+        [[ -n "$j_pid" ]] && printf 'PID=%s\n' "$j_pid"
+        printf 'STARTED_AT=%s\n' "$j_started"
+        [[ -n "$j_finished" ]] && printf 'FINISHED_AT=%s\n' "$j_finished"
+        [[ -n "$j_exit" ]] && printf 'EXIT_CODE=%s\n' "$j_exit"
+        echo "--- log tail (last ${args[2]} lines) ---"
+        if [[ -f "$log_file" ]]; then
+            tail -n "${args[2]}" "$log_file"
+        else
+            echo "(no log output yet)"
+        fi
+        ;;
+
     stack-apply)
         require_writable
-        (( ${#args[@]} >= 3 )) || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth] [service=<name> ...]"
+        (( ${#args[@]} >= 3 )) || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth] [async] [service=<name> ...]"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
         case "$action" in
@@ -1122,12 +1393,17 @@ case "$subcmd" in
             *) fail "unsupported stack-apply action: $action" ;;
         esac
         auth_flag=""
+        async_flag=0
         svc_args=()
         for opt in "${args[@]:3}"; do
             case "$opt" in
                 with-auth)
                     [[ -z "$auth_flag" ]] || fail "duplicate stack-apply option: with-auth"
                     auth_flag="with-auth"
+                    ;;
+                async)
+                    (( async_flag == 0 )) || fail "duplicate stack-apply option: async"
+                    async_flag=1
                     ;;
                 service=*)
                     svc="${opt#service=}"
@@ -1145,6 +1421,9 @@ case "$subcmd" in
         done
         if [[ -n "$auth_flag" ]]; then
             [[ "$action" == "pull" || "$action" == "pull-up" ]] || fail "with-auth is only supported for pull and pull-up"
+        fi
+        if (( async_flag )); then
+            [[ "$action" == "build" || "$action" == "up-build" || "$action" == "deploy" ]] || fail "async is only supported for build, up-build, and deploy"
         fi
         # INVARIANT: mirrored in policy.py; `docker compose down` does not accept service names.
         if (( ${#svc_args[@]} > 0 )) && [[ "$action" == "down" ]]; then
@@ -1213,13 +1492,23 @@ case "$subcmd" in
             build)
                 # INVARIANT: validate compose config before building images.
                 docker compose config --quiet
-                docker compose build ${svc_args[@]+"${svc_args[@]}"}
+                if (( async_flag )); then
+                    spawn_compose_build_job "${args[1]}" "$stack_dir" "build" ${svc_args[@]+"${svc_args[@]}"}
+                else
+                    docker compose build ${svc_args[@]+"${svc_args[@]}"}
+                fi
                 ;;
             up-build)
-                # INVARIANT: set -e aborts on failed config check before building/recreating.
+                # INVARIANT: set -e aborts on failed config check; separate build from recreate
+                # so a build failure or timeout never leaves containers half-recreated.
                 docker compose config --quiet
-                docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
-                docker compose ps
+                if (( async_flag )); then
+                    spawn_compose_build_job "${args[1]}" "$stack_dir" "up-build" ${svc_args[@]+"${svc_args[@]}"}
+                else
+                    docker compose build ${svc_args[@]+"${svc_args[@]}"}
+                    docker compose up -d --no-build ${svc_args[@]+"${svc_args[@]}"}
+                    docker compose ps
+                fi
                 ;;
             deploy)
                 # INVARIANT: --ff-only refuses divergent history/merge commits on target hosts;
@@ -1233,8 +1522,13 @@ case "$subcmd" in
                 [[ -n "$git_root" ]] || git_root="$stack_dir"
                 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$git_root" pull --ff-only
                 docker compose config --quiet
-                docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
-                docker compose ps
+                if (( async_flag )); then
+                    spawn_compose_build_job "${args[1]}" "$stack_dir" "deploy" ${svc_args[@]+"${svc_args[@]}"}
+                else
+                    docker compose build ${svc_args[@]+"${svc_args[@]}"}
+                    docker compose up -d --no-build ${svc_args[@]+"${svc_args[@]}"}
+                    docker compose ps
+                fi
                 ;;
             down)
                 # INVARIANT: never pass -v, --volumes, or --rmi to `docker compose down` so
@@ -1249,16 +1543,21 @@ case "$subcmd" in
 
     stack-sync)
         require_writable
-        (( ${#args[@]} >= 4 )) || fail "usage: stack-sync <stack> <branch> <build|pull-only> [service=<name> ...]"
+        (( ${#args[@]} >= 4 )) || fail "usage: stack-sync <stack> <branch> <build|pull-only> [async] [service=<name> ...]"
         stack="${args[1]}"
         branch="${args[2]}"
         mode="${args[3]}"
         validate_ident "$stack"
         validate_ident "$branch"
         [[ "$mode" == "build" || "$mode" == "pull-only" ]] || fail "unsupported stack-sync mode: $mode (use build or pull-only)"
+        async_flag=0
         svc_args=()
         for opt in "${args[@]:4}"; do
             case "$opt" in
+                async)
+                    (( async_flag == 0 )) || fail "duplicate stack-sync option: async"
+                    async_flag=1
+                    ;;
                 service=*)
                     svc="${opt#service=}"
                     validate_ident "$svc"
@@ -1276,6 +1575,9 @@ case "$subcmd" in
         # INVARIANT: mirrored in policy.py; pull-only mode skips docker compose.
         if (( ${#svc_args[@]} > 0 )) && [[ "$mode" != "build" ]]; then
             fail "service= is only supported when mode is build"
+        fi
+        if (( async_flag )) && [[ "$mode" != "build" ]]; then
+            fail "async is only supported when mode is build"
         fi
         stack_dir=$(resolve_stack_dir "$stack")
         git_root=$(resolve_git_root "$stack_dir" || true)
@@ -1296,8 +1598,15 @@ case "$subcmd" in
         git_in_stack "$git_root" merge --ff-only FETCH_HEAD
         if [[ "$mode" == "build" ]]; then
             docker compose config --quiet
-            docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
-            docker compose ps
+            if (( async_flag )); then
+                spawn_compose_build_job "$stack" "$stack_dir" "stack-sync-build" ${svc_args[@]+"${svc_args[@]}"}
+            else
+                # INVARIANT: separate build from recreate so a build failure or timeout
+                # never leaves containers half-recreated.
+                docker compose build ${svc_args[@]+"${svc_args[@]}"}
+                docker compose up -d --no-build ${svc_args[@]+"${svc_args[@]}"}
+                docker compose ps
+            fi
         else
             git_in_stack "$git_root" status -sb
         fi

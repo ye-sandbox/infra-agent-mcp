@@ -828,8 +828,23 @@ def validate_vacuum_size(vacuum_size: str) -> str:
 
 # INVARIANT: cap must stay identical to MAX_COMPOSE_SERVICES in remote/infra-agent-ctl.
 _MAX_COMPOSE_SERVICES = 32
+_MAX_STORED_JOBS = 50
+
+# INVARIANT: must stay identical to validate_job_id() in remote/infra-agent-ctl;
+# forbids leading '-', '.', and path separators so job files stay strictly inside JOBS_DIR.
+_JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$")
 
 _STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down")
+_ASYNC_STACK_ACTIONS = ("build", "up-build", "deploy")
+
+
+def validate_job_id(job_id: str) -> None:
+    """Validate an async build job identifier for strict path confinement."""
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        raise PolicyError(
+            f"Invalid job_id: '{job_id}' "
+            "(expected 8..64 chars matching ^[a-zA-Z0-9][a-zA-Z0-9_-]{7,63}$)."
+        )
 
 
 def validate_services(services: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
@@ -858,6 +873,7 @@ def check_stack_apply(
     action: str,
     confirm: bool,
     services: list[str] | tuple[str, ...] | None = None,
+    async_job: bool = False,
 ) -> tuple[str, ...]:
     """Enforce per-tier and global operation mode policy before dispatching stack-apply."""
     validate_identifier(stack, "stack")
@@ -865,6 +881,12 @@ def check_stack_apply(
         raise PolicyError(
             f"Unsupported stack action: '{action}' "
             "(use pull, up, restart, pull-up, build, up-build, deploy or down)."
+        )
+    if async_job and action not in _ASYNC_STACK_ACTIONS:
+        allowed_async = ", ".join(_ASYNC_STACK_ACTIONS)
+        raise PolicyError(
+            f"async_job=True is only supported for build actions ({allowed_async}), "
+            f"not '{action}'."
         )
     clean_services = validate_services(services)
     # INVARIANT: mirrored in remote/infra-agent-ctl; `docker compose down` does not accept service names.
@@ -960,6 +982,7 @@ def check_stack_sync(
     branch: str = "main",
     build: bool = True,
     services: list[str] | tuple[str, ...] | None = None,
+    async_job: bool = False,
 ) -> str:
     """Enforce per-tier policy, stack allowlist, and repo prefix allowlist before stack-sync."""
     validate_identifier(stack, "stack")
@@ -969,6 +992,10 @@ def check_stack_sync(
     if clean_services and not build:
         raise PolicyError(
             "services cannot be specified when build=False (pull-only mode does not run docker compose)."
+        )
+    if async_job and not build:
+        raise PolicyError(
+            "async_job=True requires build=True (pull-only sync is synchronous)."
         )
     mode = _check_writable(host, "stack sync")
     if host.allowed_stacks and stack not in host.allowed_stacks:

@@ -60,6 +60,7 @@ from infra_agent_mcp.policy import (
     register_generated_host,
     validate_bao_secret_path,
     validate_identifier,
+    validate_job_id,
     validate_log_grep,
     validate_services,
     validate_since,
@@ -103,10 +104,13 @@ Infrastructure tools over restricted SSH. Recommended flow:
 3. unit_status / service_logs / stack_logs: inspect logs (optional since/errors_only/grep filters).
 4. fleet_updates / stack_updates / stack_plan: batch drift/update checks or compose config validation.
 5. stack_sync / stack_apply / unit_restart / docker_prune: mutate only when needed.
-   In multi-service Compose stacks, ALWAYS pass `services=["svc1", ...]` to `stack_apply`,
-   `stack_sync`, or `stack_deploy_app` when only specific services changed so unrelated services
-   are not rebuilt or restarted; omit `services` when multiple shared configs changed or the
-   whole stack needs updating.
+   In multi-service Compose stacks, inspect `git diff --stat` and ALWAYS pass `services=["svc1", ...]`
+   to `stack_apply`, `stack_sync`, or `stack_deploy_app` when only specific services changed so
+   unrelated services are not rebuilt or restarted; omit `services` when shared configs changed or
+   the whole stack needs updating.
+   For heavy/multi-minute Docker builds (e.g., Chromium, Playwright, large frontend/Rust builds),
+   pass `async_job=True` to `stack_sync` / `stack_apply` and poll progress with `stack_job_status`
+   instead of hitting the MCP timeout or polling via `host_exec`.
 
 Tiers:
 - operational: stack_apply, unit_restart and docker_prune allowed on allowlisted stacks/units.
@@ -740,6 +744,15 @@ def _format_service_tokens(services: tuple[str, ...]) -> list[str]:
     return [f"service={svc}" for svc in services]
 
 
+@_audited_tool(annotations=_READ)
+async def stack_job_status(host: str, job_id: str, lines: int = 80) -> str:
+    """Check status and log tail of a detached async stack_apply/stack_sync build job."""
+    cfg = _get_host(host)
+    validate_job_id(job_id)
+    bounded = max(1, min(lines, 500))
+    return await _run_remote(cfg, f"stack-job-status {job_id} {bounded}", keep_tail=True)
+
+
 @_audited_tool(annotations=_WRITE)
 async def stack_apply(
     host: str,
@@ -748,22 +761,34 @@ async def stack_apply(
     confirm: bool = False,
     verify: bool = False,
     services: list[str] | None = None,
+    async_job: bool = False,
 ) -> str:
     """Apply a scoped Docker Compose action according to host tier policy.
 
     Actions:
     - pull / up / restart / pull-up: standard lifecycle (pull-up = config --quiet -> pull -> up -d).
-    - build / up-build: build images locally (up-build = config --quiet -> up -d --build -> ps).
-    - deploy: git pull --ff-only -> config --quiet -> up -d --build -> ps (180s timeout).
+    - build / up-build: build images locally (up-build = config --quiet -> build -> up -d --no-build -> ps).
+    - deploy: git pull --ff-only -> config --quiet -> build -> up -d --no-build -> ps (180s timeout).
     - down: docker compose down without removing volumes; always requires confirm=True.
     `services`: optional list of Compose service names to target (not allowed with `down`).
-    In multi-service stacks, pass ONLY the changed services to avoid unnecessary rebuilds/restarts;
-    omit `services` to operate on the entire stack. Compose still ensures `depends_on` services run.
+    In multi-service stacks, inspect `git diff --stat` and pass ONLY the changed services to avoid
+    unnecessary rebuilds/restarts; omit `services` to operate on the entire stack. Compose still
+    ensures `depends_on` services run.
+    `async_job`: when True (only for `build`, `up-build`, `deploy`; incompatible with `verify=True`),
+    validates config/git synchronously, detaches the build/recreate job on the host, and returns a
+    `JOB_ID` to monitor via `stack_job_status`. Use for heavy/multi-minute builds.
     When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) across the
     whole stack and automatically triggers `stack-rollback` on failure.
     """
     cfg = _get_host(host)
-    clean_services = check_stack_apply(cfg, stack, action, confirm, services=services)
+    clean_services = check_stack_apply(
+        cfg, stack, action, confirm, services=services, async_job=async_job
+    )
+    if async_job and verify:
+        raise PolicyError(
+            "verify=True cannot be combined with async_job=True; "
+            "poll stack_job_status until finished, then run stack_plan/stack_logs."
+        )
     if verify and action not in _VERIFY_STACK_ACTIONS:
         allowed = ", ".join(_VERIFY_STACK_ACTIONS)
         raise PolicyError(
@@ -778,7 +803,11 @@ async def stack_apply(
             cfg.snapshot_max_age_hours,
             f"stack_apply '{stack}' ({action})",
         )
-    timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
+    timeout_s = (
+        _SSH_BUILD_TIMEOUT_S
+        if (action in _BUILD_STACK_ACTIONS and not async_job)
+        else None
+    )
     auth_payload = (
         await _resolve_workstation_registry_auth()
         if action in ("pull", "pull-up")
@@ -787,6 +816,8 @@ async def stack_apply(
     cmd_parts = ["stack-apply", stack, action]
     if auth_payload is not None:
         cmd_parts.append("with-auth")
+    if async_job:
+        cmd_parts.append("async")
     cmd_parts.extend(_format_service_tokens(clean_services))
     remote_cmd = " ".join(cmd_parts)
     try:
@@ -878,14 +909,20 @@ async def stack_sync(
     confirm: bool = False,
     verify: bool = False,
     services: list[str] | None = None,
+    async_job: bool = False,
 ) -> str:
     """Sync an allowlisted git-backed stack via a zero-key local git bundle over SSH stdin.
 
     Resolves repo_url (or host.stack_repos[stack]), creates a single-branch bundle locally (max 50 MiB),
-    verifies and fast-forwards on the VM, and runs `docker compose up -d --build` when build=True.
+    verifies and fast-forwards on the VM, and runs `docker compose build` -> `up -d --no-build` -> `ps`
+    when build=True.
     `services`: optional list of Compose service names to rebuild/recreate (only when build=True).
-    In multi-service stacks, pass ONLY the services affected by the synced commits to avoid
-    unnecessary rebuilds; omit `services` when shared files/dependencies or all services changed.
+    In multi-service stacks, inspect `git diff --stat` and pass ONLY the services affected by the
+    synced commits to avoid unnecessary rebuilds; omit `services` when shared files/dependencies or
+    all services changed.
+    `async_job`: when True (requires `build=True`; incompatible with `verify=True`), performs bundle
+    verify/fetch/merge and compose config check synchronously, detaches the build/recreate job on the
+    host, and returns a `JOB_ID` to monitor via `stack_job_status`. Use for heavy/multi-minute builds.
     When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) across the
     whole stack and automatically triggers `stack-rollback` on failure.
     """
@@ -899,7 +936,13 @@ async def stack_sync(
         branch=branch,
         build=build,
         services=clean_services,
+        async_job=async_job,
     )
+    if async_job and verify:
+        raise PolicyError(
+            "verify=True cannot be combined with async_job=True; "
+            "poll stack_job_status until finished, then run stack_plan/stack_logs."
+        )
     if cfg.pve_host and cfg.pve_vmid is not None:
         pve_cfg = _get_host(cfg.pve_host)
         await _require_recent_agent_snapshot(
@@ -910,7 +953,10 @@ async def stack_sync(
         )
     bundle_bytes = await _create_local_git_bundle(effective_repo, branch=branch)
     mode = "build" if build else "pull-only"
-    cmd_parts = ["stack-sync", stack, branch, mode, *_format_service_tokens(clean_services)]
+    cmd_parts = ["stack-sync", stack, branch, mode]
+    if async_job:
+        cmd_parts.append("async")
+    cmd_parts.extend(_format_service_tokens(clean_services))
     out = await _run_remote(
         cfg,
         " ".join(cmd_parts),
@@ -1378,8 +1424,8 @@ def safe_stack_deploy(host: str, stack: str, services: str = "") -> str:
     else:
         svc_arg = ""
         svc_guidance = (
-            "If only specific services inside a multi-service stack changed, pass "
-            "`services=['svc1', ...]` to avoid rebuilding/restarting unrelated services"
+            "Inspect `git diff --stat` and if only specific services inside a multi-service stack "
+            "changed, pass `services=['svc1', ...]` to avoid rebuilding/restarting unrelated services"
         )
     return (
         f"Deploy stack '{stack}' on host '{host}' safely:\n"
@@ -1395,7 +1441,9 @@ def safe_stack_deploy(host: str, stack: str, services: str = "") -> str:
         f"5. {svc_guidance}. Execute the update using `stack_sync(..., verify=True{svc_arg})` "
         "for zero-key git bundle stacks or "
         f"`stack_apply(..., action='pull-up'|'up-build'|'deploy', verify=True{svc_arg})` for "
-        "registry/VM-built stacks. If a `CHANGE_REQUEST` is returned, inspect `review_tool` "
+        "registry/VM-built stacks. For heavy/multi-minute builds, pass `async_job=True` (without "
+        "`verify=True`) and poll `stack_job_status(host, job_id)` until finished instead of "
+        "risking a timeout. If a `CHANGE_REQUEST` is returned, inspect `review_tool` "
         "output and obtain explicit confirmation before retrying with `confirm=True`.\n"
         f"6. Confirm post-rollout health with `stack_logs(host='{host}', stack='{stack}', "
         "lines=50, since='15m', errors_only=True)`."

@@ -1281,3 +1281,31 @@ def test_validate_bao_secret_path_and_token_redaction() -> None:
     assert "hvb." not in redacted
     assert "hvr." not in redacted
     assert "[REDACTED_TOKEN]" in redacted
+
+
+def test_validate_job_id_and_async_stack_policy() -> None:
+    from infra_agent_mcp.policy import validate_job_id
+
+    validate_job_id("job-20261220T175000Z-a1b2c3")
+    for bad in ("", "short", "-leading", "dot.name", "../escape", "a" * 65):
+        with pytest.raises(PolicyError, match="Invalid job_id"):
+            validate_job_id(bad)
+
+    host = HostConfig(
+        name="worker",
+        ssh_host="worker",
+        tier="operational",
+        allowed_stacks=("app",),
+        allowed_repo_prefixes=("https://github.com/org/",),
+        stack_repos={"app": "https://github.com/org/app.git"},
+    )
+    assert check_stack_apply(host, "app", "up-build", confirm=False, async_job=True) == ()
+    assert check_stack_apply(host, "app", "deploy", confirm=False, async_job=True) == ()
+    assert check_stack_apply(host, "app", "build", confirm=False, async_job=True) == ()
+    for sync_only in ("pull", "up", "restart", "pull-up", "down"):
+        with pytest.raises(PolicyError, match="async_job=True is only supported"):
+            check_stack_apply(host, "app", sync_only, confirm=True, async_job=True)
+
+    assert check_stack_sync(host, "app", build=True, async_job=True) == "https://github.com/org/app.git"
+    with pytest.raises(PolicyError, match="async_job=True requires build=True"):
+        check_stack_sync(host, "app", build=False, async_job=True)

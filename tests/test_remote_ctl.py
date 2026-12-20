@@ -21,7 +21,12 @@ def env(tmp_path):
     stack_dir.mkdir(parents=True)
     (conf / "stacks.conf").write_text(f"app={stack_dir}\na.b={stack_dir}\n")
     script = tmp_path / "ctl"
-    script.write_text(CTL.read_text().replace("/etc/infra-agent-ctl", str(conf)))
+    jobs_dir = tmp_path / "jobs"
+    script.write_text(
+        CTL.read_text()
+        .replace("/etc/infra-agent-ctl", str(conf))
+        .replace("/var/lib/infra-agent-ctl/jobs", str(jobs_dir))
+    )
     script.chmod(0o755)
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -31,7 +36,7 @@ def env(tmp_path):
         p.chmod(0o755)
     log = tmp_path / "calls.log"
     log.touch()
-    return {"script": script, "bin": bindir, "log": log, "conf": conf}
+    return {"script": script, "bin": bindir, "log": log, "conf": conf, "jobs": jobs_dir}
 
 
 def call(env, command, path_tail="/usr/bin:/bin"):
@@ -383,7 +388,8 @@ def test_stack_apply_build_and_up_build(env) -> None:
     cmds_up = [line for line in log_up.splitlines() if line.startswith("docker compose")]
     assert cmds_up == [
         "docker compose config --quiet",
-        "docker compose up -d --build",
+        "docker compose build",
+        "docker compose up -d --no-build",
         "docker compose ps",
     ]
 
@@ -393,7 +399,7 @@ def test_stack_apply_build_and_up_build(env) -> None:
     )
     env["log"].write_text("")
     r_fail, log_fail = call(env, "stack-apply app up-build")
-    assert r_fail.returncode != 0 and "up -d --build" not in log_fail
+    assert r_fail.returncode != 0 and "compose build" not in log_fail and "up -d" not in log_fail
 
 
 def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
@@ -417,7 +423,8 @@ def test_stack_apply_deploy_git_ssh_and_abort(env) -> None:
     )
     assert lines[1:] == [
         "docker compose config --quiet",
-        "docker compose up -d --build",
+        "docker compose build",
+        "docker compose up -d --no-build",
         "docker compose ps",
     ]
 
@@ -472,7 +479,8 @@ def test_stack_apply_services_scoping_and_guards(env) -> None:
     cmds_up = [line for line in log_up.splitlines() if line.startswith("docker compose")]
     assert cmds_up == [
         "docker compose config --quiet",
-        "docker compose up -d --build api worker",
+        "docker compose build api worker",
+        "docker compose up -d --no-build api worker",
         "docker compose ps",
     ]
 
@@ -521,7 +529,8 @@ def test_stack_apply_services_scoping_and_guards(env) -> None:
     env["log"].write_text("")
     r_deploy, log_deploy = call(env, "stack-apply app deploy service=api")
     assert r_deploy.returncode == 0, r_deploy.stderr
-    assert "docker compose up -d --build api" in log_deploy
+    assert "docker compose build api" in log_deploy
+    assert "docker compose up -d --no-build api" in log_deploy
 
     # Guards: down rejects service=, duplicates/invalid identifiers/unknown options fail closed.
     r_down, _ = call(env, "stack-apply app down service=api")
@@ -1628,7 +1637,8 @@ def test_stack_sync_real_git_and_guards(env, tmp_path) -> None:
     compose_cmds = [line for line in log_build.splitlines() if line.startswith("docker compose")]
     assert compose_cmds == [
         "docker compose config --quiet",
-        "docker compose up -d --build",
+        "docker compose build",
+        "docker compose up -d --no-build",
         "docker compose ps",
     ]
 
@@ -1657,7 +1667,8 @@ def test_stack_sync_real_git_and_guards(env, tmp_path) -> None:
     assert r_svc_build.returncode == 0, r_svc_build.stderr
     assert [line for line in log_svc_build.splitlines() if line.startswith("docker compose")] == [
         "docker compose config --quiet",
-        "docker compose up -d --build web worker",
+        "docker compose build web worker",
+        "docker compose up -d --no-build web worker",
         "docker compose ps",
     ]
 
@@ -1889,7 +1900,8 @@ def test_monorepo_stack_subdirectory_git_commands(env, tmp_path) -> None:
     assert "image: nginx:2" in (gw_dir / "docker-compose.yml").read_text()
     assert [line for line in log_sync.splitlines() if line.startswith("docker compose")] == [
         "docker compose config --quiet",
-        "docker compose up -d --build",
+        "docker compose build",
+        "docker compose up -d --no-build",
         "docker compose ps",
     ]
 
@@ -2076,3 +2088,167 @@ def test_stack_discover_and_host_exec_stack_and_triage_with_logs(env, tmp_path) 
     assert "=== DEGRADED LOGS ===" in r_tr.stdout
     assert "--- container: api ---" in r_tr.stdout
     assert "ERROR crash" in r_tr.stdout
+
+
+def test_stack_plan_multi_service_hint(env) -> None:
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" == "compose" && "$2" == "config" && "$3" == "--services" ]]; then\n'
+        '  printf "api\\nworker\\npostgres\\n"\n'
+        'fi\n'
+    )
+    (env["bin"] / "docker").chmod(0o755)
+    r_multi, _ = call(env, "stack-plan app")
+    assert r_multi.returncode == 0, r_multi.stderr
+    assert "hint: multi-service stack (api,worker,postgres)" in r_multi.stdout
+
+    (env["bin"] / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "$1" == "compose" && "$2" == "config" && "$3" == "--services" ]]; then\n'
+        '  printf "api\\n"\n'
+        'fi\n'
+    )
+    (env["bin"] / "docker").chmod(0o755)
+    r_single, _ = call(env, "stack-plan app")
+    assert r_single.returncode == 0, r_single.stderr
+    assert "hint: multi-service stack" not in r_single.stdout
+
+
+def test_stack_apply_async_job_lifecycle_and_guards(env) -> None:
+    import time
+
+    # Unsupported action with async fails closed.
+    r_bad_action, _ = call(env, "stack-apply app up async")
+    assert r_bad_action.returncode != 0 and "only supported for build" in r_bad_action.stderr
+
+    # Valid async up-build spawns detached job and completes cleanly.
+    r_spawn, _ = call(env, "stack-apply app up-build async service=api")
+    assert r_spawn.returncode == 0, r_spawn.stderr
+    job_fields = dict(
+        line.split("=", 1) for line in r_spawn.stdout.splitlines() if "=" in line
+    )
+    job_id = job_fields["JOB_ID"]
+    assert job_fields["STACK"] == "app"
+    assert job_fields["ACTION"] == "up-build"
+    assert job_fields["SERVICES"] == "api"
+    assert job_fields["STATUS"] == "running"
+
+    done_file = env["jobs"] / f"{job_id}.done"
+    deadline = time.monotonic() + 5.0
+    while not done_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert done_file.exists(), "async job did not complete in time"
+
+    r_status, _ = call(env, f"stack-job-status {job_id} 20")
+    assert r_status.returncode == 0, r_status.stderr
+    assert f"JOB_ID={job_id}" in r_status.stdout
+    assert "STATUS=succeeded" in r_status.stdout
+    assert "EXIT_CODE=0" in r_status.stdout
+    assert "[job] finished ok" in r_status.stdout
+
+    log = env["log"].read_text()
+    assert "docker compose build api" in log
+    assert "docker compose up -d --no-build api" in log
+
+    # Invalid job_id fails closed.
+    r_bad_id, _ = call(env, "stack-job-status ../etc/passwd 20")
+    assert r_bad_id.returncode != 0 and "invalid job_id" in r_bad_id.stderr
+
+    # Unknown job_id fails closed.
+    r_missing, _ = call(env, "stack-job-status job-missing-1234 20")
+    assert r_missing.returncode != 0 and "not found" in r_missing.stderr
+
+    # Active running job blocks duplicate async job on the same stack.
+    fake_active = "job-active-0001"
+    (env["jobs"] / f"{fake_active}.meta").write_text(
+        f"JOB_ID={fake_active}\nSTACK=app\nACTION=up-build\nSERVICES=\nSTARTED_AT=2026-12-20T00:00:00Z\n"
+    )
+    (env["jobs"] / f"{fake_active}.pid").write_text(f"{os.getpid()}\n")
+    r_dup_job, _ = call(env, "stack-apply app up-build async")
+    assert r_dup_job.returncode != 0 and fake_active in r_dup_job.stderr
+
+    # Stale dead PID without .done reconciles to failed; readonly skips writing .done.
+    (env["jobs"] / f"{fake_active}.pid").write_text("999999999\n")
+    (env["conf"] / "mode").write_text("readonly\n")
+    r_ro_status, _ = call(env, f"stack-job-status {fake_active} 10")
+    assert r_ro_status.returncode == 0, r_ro_status.stderr
+    assert "STATUS=failed" in r_ro_status.stdout
+    assert not (env["jobs"] / f"{fake_active}.done").exists()
+
+    (env["conf"] / "mode").unlink()
+    r_rw_status, _ = call(env, f"stack-job-status {fake_active} 10")
+    assert r_rw_status.returncode == 0, r_rw_status.stderr
+    assert "STATUS=failed" in r_rw_status.stdout
+    assert (env["jobs"] / f"{fake_active}.done").exists()
+
+
+def test_stack_sync_async_and_gc(env, tmp_path) -> None:
+    import time
+
+    # Patch MAX_STORED_JOBS=2 to verify GC prunes older finished jobs.
+    env["script"].write_text(
+        env["script"].read_text().replace("MAX_STORED_JOBS=50", "MAX_STORED_JOBS=2")
+    )
+    env["jobs"].mkdir(parents=True, exist_ok=True)
+    for idx in range(3):
+        jid = f"job-old-0000000{idx}"
+        meta = env["jobs"] / f"{jid}.meta"
+        meta.write_text(
+            f"JOB_ID={jid}\nSTACK=other\nACTION=build\nSERVICES=\nSTARTED_AT=2026-12-20T00:00:0{idx}Z\n"
+        )
+        (env["jobs"] / f"{jid}.done").write_text(
+            "STATUS=succeeded\nFINISHED_AT=2026-12-20T00:00:01Z\nEXIT_CODE=0\n"
+        )
+        (env["jobs"] / f"{jid}.log").write_text("ok\n")
+        os.utime(meta, (1700000000 + idx, 1700000000 + idx))
+
+    upstream = tmp_path / "sync-async-up"
+    upstream.mkdir()
+    g_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    subprocess.run(["git", "init", "-b", "main"], cwd=upstream, env=g_env, check=True)
+    (upstream / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:1\n")
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=upstream, env=g_env, check=True)
+
+    stack_dir = env["conf"].parent / "stacks" / "app"
+    subprocess.run(["git", "clone", str(upstream), str(stack_dir)], check=True, env=g_env)
+
+    (upstream / "docker-compose.yml").write_text("services:\n  web:\n    image: nginx:2\n")
+    subprocess.run(["git", "add", "."], cwd=upstream, env=g_env, check=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=upstream, env=g_env, check=True)
+    bundle = tmp_path / "v2.bundle"
+    subprocess.run(
+        ["git", "-C", str(upstream), "bundle", "create", str(bundle), "HEAD", "refs/heads/main"],
+        check=True,
+    )
+
+    # pull-only rejects async.
+    r_pull_async, _ = _call_bootstrap(
+        env, "stack-sync app main pull-only async", stdin_bytes=bundle.read_bytes()
+    )
+    assert r_pull_async.returncode != 0 and "only supported when mode is build" in r_pull_async.stderr
+
+    r_sync, _ = _call_bootstrap(
+        env, "stack-sync app main build async service=web", stdin_bytes=bundle.read_bytes()
+    )
+    assert r_sync.returncode == 0, r_sync.stderr
+    assert "image: nginx:2" in (stack_dir / "docker-compose.yml").read_text()
+    job_id = dict(line.split("=", 1) for line in r_sync.stdout.splitlines() if "=" in line)["JOB_ID"]
+
+    deadline = time.monotonic() + 5.0
+    while not (env["jobs"] / f"{job_id}.done").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert (env["jobs"] / f"{job_id}.done").exists()
+
+    # GC pruned oldest finished job (job-old-00000000), keeping active job + 2 newest finished.
+    remaining = sorted(p.name for p in env["jobs"].glob("*.meta"))
+    assert "job-old-00000000.meta" not in remaining
+    assert "job-old-00000001.meta" in remaining
+    assert "job-old-00000002.meta" in remaining
+    assert f"{job_id}.meta" in remaining

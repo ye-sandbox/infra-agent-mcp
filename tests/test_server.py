@@ -1764,3 +1764,50 @@ def test_stack_deploy_app_with_openbao_bao_path(ssh, monkeypatch, tmp_path) -> N
                 bao_path="secret/apps/prod/app",
             )
         )
+
+
+def test_stack_async_job_tools_and_guards(ssh, monkeypatch) -> None:
+    ssh["proc"] = FakeProc(b"JOB_ID=job-20261220T180000Z-abc123\nSTATUS=running\n")
+
+    out = run(
+        server.stack_apply(
+            "worker", "app", "up-build", services=["api"], async_job=True
+        )
+    )
+    assert "JOB_ID=job-20261220T180000Z-abc123" in out
+    assert ssh["calls"][-1][-1] == "stack-apply app up-build async service=api"
+
+    with pytest.raises(PolicyError, match="cannot be combined with async_job"):
+        run(server.stack_apply("worker", "app", "up-build", verify=True, async_job=True))
+
+    with pytest.raises(PolicyError, match="only supported for build actions"):
+        run(server.stack_apply("worker", "app", "pull-up", async_job=True))
+
+    # stack_sync async
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        return b"BUNDLE"
+
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+
+    out_sync = run(
+        server.stack_sync("worker", "app", services=["api"], async_job=True)
+    )
+    assert "STATUS=running" in out_sync
+    assert ssh["calls"][-1][-1] == "stack-sync app main build async service=api"
+
+    with pytest.raises(PolicyError, match="cannot be combined with async_job"):
+        run(server.stack_sync("worker", "app", verify=True, async_job=True))
+
+    # stack_job_status clamps lines, rejects bad job_id, and preserves tail on truncation.
+    ssh["proc"] = FakeProc(b"JOB_ID=job-20261220T180000Z-abc123\nSTATUS=succeeded\n")
+    st_out = run(server.stack_job_status("worker", "job-20261220T180000Z-abc123", lines=999))
+    assert "STATUS=succeeded" in st_out
+    assert ssh["calls"][-1][-1] == "stack-job-status job-20261220T180000Z-abc123 500"
+
+    with pytest.raises(PolicyError, match="Invalid job_id"):
+        run(server.stack_job_status("worker", "../bad", lines=50))
+
+    monkeypatch.setenv("INFRA_AGENT_MAX_OUTPUT_CHARS", "12")
+    ssh["proc"] = FakeProc(b"0123456789ABCDEF")
+    trunc_out = run(server.stack_job_status("worker", "job-20261220T180000Z-abc123", lines=10))
+    assert trunc_out.endswith("456789ABCDEF")
