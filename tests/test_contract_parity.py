@@ -58,6 +58,7 @@ def test_byte_cap_constants_parity() -> None:
         "DOCKER_AUTH_MAX_BYTES": (policy._DOCKER_AUTH_MAX_BYTES, 16_384),
         "HOST_EXEC_MAX_BYTES": (policy._HOST_EXEC_MAX_BYTES, 16_384),
         "HOST_EXEC_TIMEOUT_MAX": (policy._HOST_EXEC_TIMEOUT_MAX, 180),
+        "MAX_COMPOSE_SERVICES": (policy._MAX_COMPOSE_SERVICES, 32),
     }
     for bash_name, (py_val, canonical) in expected_caps.items():
         bash_val = _bash_int_var(bash_name)

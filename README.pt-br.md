@@ -152,8 +152,8 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | `stack_plan` | Read-only | `host`, `stack` | `stack-plan` |
 | `stack_updates` | Read-only | `host`, `check_registry=False` | `stack-updates <offline\|registry> ...` (tabela TSV de drift/sync em `allowed_stacks`; resolve `no-auth(<sha>)` localmente via `stack_repos`; `180s` se `check_registry=True`) |
 | `fleet_updates` | Read-only | `hosts: list[str] \| None = None`, `check_registry=False` | `stack-updates` *(TSV consolidado em paralelo na frota)* |
-| `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False` | `stack-apply` (`180s` de timeout para build/deploy; `down` nunca remove volumes e sempre exige `confirm=True`) |
-| `stack_sync` | Destrutiva | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False` | `stack-sync` (`180s` de timeout; gera bundle Git local máx. 50 MiB, envia via `stdin`, `merge --ff-only` e opcionalmente faz build) |
+| `stack_apply` | Destrutiva | `host`, `stack`, `action="pull"\|"up"\|"restart"\|"pull-up"\|"build"\|"up-build"\|"deploy"\|"down"`, `confirm=False`, `verify=False`, `services=None` | `stack-apply` (`180s` de timeout para build/deploy; lista opcional `services` limita a serviços específicos, recusada com `down`; `down` nunca remove volumes e sempre exige `confirm=True`) |
+| `stack_sync` | Destrutiva | `host`, `stack`, `branch="main"`, `repo_url=""`, `build=True`, `confirm=False`, `verify=False`, `services=None` | `stack-sync` (`180s` de timeout; gera bundle Git local máx. 50 MiB, envia via `stdin`, `merge --ff-only` e opcionalmente faz build; lista opcional `services` limita o rebuild/recreate quando `build=True`) |
 | `stack_bootstrap` | Destrutiva | `host`, `root`, `stack`, `source="git"\|"bundle"\|"compose"`, `repo_url=""`, `compose_yaml=""`, `confirm=False`, `branch="main"` | `stack-bootstrap` (`180s` de timeout; clona repo, envia bundle Git local máx. 50 MiB ou grava `docker-compose.yml` via `stdin` máx. 64 KB, valida, registra em `stacks.conf` + `hosts.generated.yaml` e faz rollback em falha) |
 | `stack_env_set` | Destrutiva | `host`, `stack`, `env_file`, `confirm=False` | `stack-env-set` (envia `.env` local via `stdin` máx. 64 KB sem ecoar valores, grava `.env` `0600` atomicamente, retorna apenas `KEY=[SET]`) |
 | `unit_restart` | Destrutiva | `host`, `unit`, `confirm=False` | `unit-restart` |
@@ -173,7 +173,7 @@ Adicione `infra-agent-mcp` à configuração do seu cliente MCP:
 | Prompt | Argumentos | Fluxo |
 |---|---|---|
 | `triage_fleet` | `hosts=""` | Triagem somente leitura: `list_hosts` -> `fleet_triage` -> `service_logs` / `stack_logs` filtrados |
-| `safe_stack_deploy` | `host`, `stack` | Deploy seguro por tier: `stack_plan` -> `stack_updates` -> `stack_sync` ou `stack_apply(verify=True)` (respeitando `CHANGE_REQUEST`) -> `stack_logs` |
+| `safe_stack_deploy` | `host`, `stack`, `services=""` | Deploy seguro por tier: `stack_plan` -> `stack_updates` -> `stack_sync` ou `stack_apply(verify=True)` (usando `services=[...]` quando apenas serviços específicos mudaram; respeitando `CHANGE_REQUEST`) -> `stack_logs` |
 
 ### Fluxos de Deploy Padronizados
 

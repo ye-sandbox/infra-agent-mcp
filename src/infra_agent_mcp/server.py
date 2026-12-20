@@ -61,6 +61,7 @@ from infra_agent_mcp.policy import (
     validate_bao_secret_path,
     validate_identifier,
     validate_log_grep,
+    validate_services,
     validate_since,
     validate_vmid,
 )
@@ -102,6 +103,10 @@ Infrastructure tools over restricted SSH. Recommended flow:
 3. unit_status / service_logs / stack_logs: inspect logs (optional since/errors_only/grep filters).
 4. fleet_updates / stack_updates / stack_plan: batch drift/update checks or compose config validation.
 5. stack_sync / stack_apply / unit_restart / docker_prune: mutate only when needed.
+   In multi-service Compose stacks, ALWAYS pass `services=["svc1", ...]` to `stack_apply`,
+   `stack_sync`, or `stack_deploy_app` when only specific services changed so unrelated services
+   are not rebuilt or restarted; omit `services` when multiple shared configs changed or the
+   whole stack needs updating.
 
 Tiers:
 - operational: stack_apply, unit_restart and docker_prune allowed on allowlisted stacks/units.
@@ -730,6 +735,11 @@ async def _finalize_verified_rollout(cfg: HostConfig, stack: str, rollout_out: s
     )
 
 
+def _format_service_tokens(services: tuple[str, ...]) -> list[str]:
+    """Format validated Compose service names as remote `service=<name>` tokens."""
+    return [f"service={svc}" for svc in services]
+
+
 @_audited_tool(annotations=_WRITE)
 async def stack_apply(
     host: str,
@@ -737,6 +747,7 @@ async def stack_apply(
     action: Literal["pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down"],
     confirm: bool = False,
     verify: bool = False,
+    services: list[str] | None = None,
 ) -> str:
     """Apply a scoped Docker Compose action according to host tier policy.
 
@@ -745,11 +756,14 @@ async def stack_apply(
     - build / up-build: build images locally (up-build = config --quiet -> up -d --build -> ps).
     - deploy: git pull --ff-only -> config --quiet -> up -d --build -> ps (180s timeout).
     - down: docker compose down without removing volumes; always requires confirm=True.
-    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) and
-    automatically triggers `stack-rollback` on failure.
+    `services`: optional list of Compose service names to target (not allowed with `down`).
+    In multi-service stacks, pass ONLY the changed services to avoid unnecessary rebuilds/restarts;
+    omit `services` to operate on the entire stack. Compose still ensures `depends_on` services run.
+    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) across the
+    whole stack and automatically triggers `stack-rollback` on failure.
     """
     cfg = _get_host(host)
-    check_stack_apply(cfg, stack, action, confirm)
+    clean_services = check_stack_apply(cfg, stack, action, confirm, services=services)
     if verify and action not in _VERIFY_STACK_ACTIONS:
         allowed = ", ".join(_VERIFY_STACK_ACTIONS)
         raise PolicyError(
@@ -770,11 +784,11 @@ async def stack_apply(
         if action in ("pull", "pull-up")
         else None
     )
-    remote_cmd = (
-        f"stack-apply {stack} {action} with-auth"
-        if auth_payload is not None
-        else f"stack-apply {stack} {action}"
-    )
+    cmd_parts = ["stack-apply", stack, action]
+    if auth_payload is not None:
+        cmd_parts.append("with-auth")
+    cmd_parts.extend(_format_service_tokens(clean_services))
+    remote_cmd = " ".join(cmd_parts)
     try:
         out = await _run_remote(
             cfg, remote_cmd, stdin_data=auth_payload, timeout_s=timeout_s
@@ -863,17 +877,28 @@ async def stack_sync(
     build: bool = True,
     confirm: bool = False,
     verify: bool = False,
+    services: list[str] | None = None,
 ) -> str:
     """Sync an allowlisted git-backed stack via a zero-key local git bundle over SSH stdin.
 
     Resolves repo_url (or host.stack_repos[stack]), creates a single-branch bundle locally (max 50 MiB),
     verifies and fast-forwards on the VM, and runs `docker compose up -d --build` when build=True.
-    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) and
-    automatically triggers `stack-rollback` on failure.
+    `services`: optional list of Compose service names to rebuild/recreate (only when build=True).
+    In multi-service stacks, pass ONLY the services affected by the synced commits to avoid
+    unnecessary rebuilds; omit `services` when shared files/dependencies or all services changed.
+    When verify=True, runs a post-rollout smoke check (`stack-updates` + `stack-plan`) across the
+    whole stack and automatically triggers `stack-rollback` on failure.
     """
     cfg = _get_host(host)
+    clean_services = validate_services(services)
     effective_repo = check_stack_sync(
-        cfg, stack, repo_url=repo_url, confirm=confirm, branch=branch
+        cfg,
+        stack,
+        repo_url=repo_url,
+        confirm=confirm,
+        branch=branch,
+        build=build,
+        services=clean_services,
     )
     if cfg.pve_host and cfg.pve_vmid is not None:
         pve_cfg = _get_host(cfg.pve_host)
@@ -885,9 +910,10 @@ async def stack_sync(
         )
     bundle_bytes = await _create_local_git_bundle(effective_repo, branch=branch)
     mode = "build" if build else "pull-only"
+    cmd_parts = ["stack-sync", stack, branch, mode, *_format_service_tokens(clean_services)]
     out = await _run_remote(
         cfg,
-        f"stack-sync {stack} {branch} {mode}",
+        " ".join(cmd_parts),
         stdin_data=bundle_bytes,
         timeout_s=_SSH_BUILD_TIMEOUT_S,
     )
@@ -984,15 +1010,19 @@ async def stack_deploy_app(
     action: Literal["up", "up-build", "pull-up", "deploy"] = "up-build",
     verify: bool = True,
     confirm: bool = False,
+    services: list[str] | None = None,
 ) -> str:
     """Unified 1-call workflow to bootstrap (optional), set .env (optional), start, and verify an app.
 
     - Provide `root` (+ `source` and `repo_url`/`compose_yaml`) to bootstrap a new stack first.
     - Provide `env_file` or `bao_path` (not both) to blind-pipe `.env` before starting containers.
+    - `services`: optional list of Compose service names to target; in multi-service stacks, pass
+      only the changed services to avoid unnecessary rebuilds/restarts.
     - Runs `stack_apply` (`up`, `up-build`, `pull-up`, or `deploy`) and optional post-rollout `verify`.
     """
     cfg = _get_host(host)
     validate_identifier(stack, "stack")
+    clean_services = validate_services(services)
     if env_file.strip() and bao_path.strip():
         raise PolicyError("Provide at most one of 'env_file' or 'bao_path', not both.")
     if root:
@@ -1055,16 +1085,16 @@ async def stack_deploy_app(
         await _run_remote(cfg, f"stack-env-set {stack}", stdin_data=env_content)
         sections.append("[env]\n" + "\n".join(f"{k}=[SET]" for k in keys))
 
-    check_stack_apply(cfg, stack, action, confirm)
+    clean_services = check_stack_apply(cfg, stack, action, confirm, services=clean_services)
     timeout_s = _SSH_BUILD_TIMEOUT_S if action in _BUILD_STACK_ACTIONS else None
     auth_payload = (
         await _resolve_workstation_registry_auth() if action == "pull-up" else None
     )
-    remote_cmd = (
-        f"stack-apply {stack} {action} with-auth"
-        if auth_payload is not None
-        else f"stack-apply {stack} {action}"
-    )
+    cmd_parts = ["stack-apply", stack, action]
+    if auth_payload is not None:
+        cmd_parts.append("with-auth")
+    cmd_parts.extend(_format_service_tokens(clean_services))
+    remote_cmd = " ".join(cmd_parts)
     apply_out = await _run_remote(
         cfg, remote_cmd, stdin_data=auth_payload, timeout_s=timeout_s
     )
@@ -1331,10 +1361,26 @@ def triage_fleet(hosts: str = "") -> str:
 
 
 @mcp.prompt()
-def safe_stack_deploy(host: str, stack: str) -> str:
+def safe_stack_deploy(host: str, stack: str, services: str = "") -> str:
     """Safe, tier-aware deployment workflow for an allowlisted Compose stack."""
     validate_identifier(host, "host")
     validate_identifier(stack, "stack")
+    parsed_services: list[str] = []
+    if services.strip():
+        for raw_svc in services.split(","):
+            svc = raw_svc.strip()
+            if svc:
+                parsed_services.append(svc)
+    clean_services = validate_services(parsed_services)
+    if clean_services:
+        svc_arg = f", services={list(clean_services)}"
+        svc_guidance = f"Target only services={list(clean_services)}"
+    else:
+        svc_arg = ""
+        svc_guidance = (
+            "If only specific services inside a multi-service stack changed, pass "
+            "`services=['svc1', ...]` to avoid rebuilding/restarting unrelated services"
+        )
     return (
         f"Deploy stack '{stack}' on host '{host}' safely:\n"
         f"1. Inspect `list_hosts` (or `infra://hosts`) and `infra://profiles/{host}` to check "
@@ -1346,8 +1392,9 @@ def safe_stack_deploy(host: str, stack: str) -> str:
         "3. If `sensitive` tier or `observer` mode applies, stop and report read-only findings.\n"
         "4. If PVE-backed without a recent `agent-*` snapshot, create one via "
         "`pve_snapshot_action` before mutating.\n"
-        "5. Execute the update using `stack_sync(..., verify=True)` for zero-key git bundle "
-        "stacks or `stack_apply(..., action='pull-up'|'up-build'|'deploy', verify=True)` for "
+        f"5. {svc_guidance}. Execute the update using `stack_sync(..., verify=True{svc_arg})` "
+        "for zero-key git bundle stacks or "
+        f"`stack_apply(..., action='pull-up'|'up-build'|'deploy', verify=True{svc_arg})` for "
         "registry/VM-built stacks. If a `CHANGE_REQUEST` is returned, inspect `review_tool` "
         "output and obtain explicit confirmation before retrying with `confirm=True`.\n"
         f"6. Confirm post-rollout health with `stack_logs(host='{host}', stack='{stack}', "

@@ -826,16 +826,52 @@ def validate_vacuum_size(vacuum_size: str) -> str:
     return vacuum_size
 
 
+# INVARIANT: cap must stay identical to MAX_COMPOSE_SERVICES in remote/infra-agent-ctl.
+_MAX_COMPOSE_SERVICES = 32
+
 _STACK_APPLY_ACTIONS = ("pull", "up", "restart", "pull-up", "build", "up-build", "deploy", "down")
 
 
-def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) -> None:
+def validate_services(services: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    """Validate an optional list of Compose service names, preserving order without duplicates."""
+    if not services:
+        return ()
+    if not isinstance(services, (list, tuple)):
+        raise PolicyError("services must be a list of service name strings.")
+    deduped: list[str] = []
+    for raw in services:
+        if not isinstance(raw, str):
+            raise PolicyError(f"Invalid service: expected string, got {type(raw).__name__}.")
+        validate_identifier(raw, "service")
+        if raw not in deduped:
+            deduped.append(raw)
+    if len(deduped) > _MAX_COMPOSE_SERVICES:
+        raise PolicyError(
+            f"Too many services ({len(deduped)}); maximum allowed is {_MAX_COMPOSE_SERVICES}."
+        )
+    return tuple(deduped)
+
+
+def check_stack_apply(
+    host: HostConfig,
+    stack: str,
+    action: str,
+    confirm: bool,
+    services: list[str] | tuple[str, ...] | None = None,
+) -> tuple[str, ...]:
     """Enforce per-tier and global operation mode policy before dispatching stack-apply."""
     validate_identifier(stack, "stack")
     if action not in _STACK_APPLY_ACTIONS:
         raise PolicyError(
             f"Unsupported stack action: '{action}' "
             "(use pull, up, restart, pull-up, build, up-build, deploy or down)."
+        )
+    clean_services = validate_services(services)
+    # INVARIANT: mirrored in remote/infra-agent-ctl; `docker compose down` does not accept service names.
+    if clean_services and action == "down":
+        raise PolicyError(
+            "services cannot be specified when action='down' "
+            "(docker compose down operates on the whole stack)."
         )
     mode = _check_writable(host, "stack mutations")
     if host.allowed_stacks and stack not in host.allowed_stacks:
@@ -845,10 +881,13 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
         )
     # INVARIANT: `down` tears down running containers and networks (though never volumes),
     # so it requires confirm=True on every non-sensitive tier, including operational.
+    action_label = "Stack action 'down'" if action == "down" else f"Stack action '{action}'"
+    if clean_services:
+        action_label = f"{action_label} (services: {', '.join(clean_services)})"
     _require_confirm(
         host,
         mode,
-        "Stack action 'down'" if action == "down" else f"Stack action '{action}'",
+        action_label,
         confirm,
         tool="stack_apply",
         target=stack,
@@ -857,6 +896,7 @@ def check_stack_apply(host: HostConfig, stack: str, action: str, confirm: bool) 
         review_tool="stack_plan",
         review_hint=" after running stack_plan",
     )
+    return clean_services
 
 
 def check_stack_bootstrap(
@@ -918,10 +958,18 @@ def check_stack_sync(
     repo_url: str = "",
     confirm: bool = False,
     branch: str = "main",
+    build: bool = True,
+    services: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Enforce per-tier policy, stack allowlist, and repo prefix allowlist before stack-sync."""
     validate_identifier(stack, "stack")
     validate_identifier(branch, "branch")
+    clean_services = validate_services(services)
+    # INVARIANT: mirrored in remote/infra-agent-ctl; pull-only mode skips docker compose.
+    if clean_services and not build:
+        raise PolicyError(
+            "services cannot be specified when build=False (pull-only mode does not run docker compose)."
+        )
     mode = _check_writable(host, "stack sync")
     if host.allowed_stacks and stack not in host.allowed_stacks:
         allowed = ", ".join(host.allowed_stacks)
@@ -935,10 +983,13 @@ def check_stack_sync(
             f"for host '{host.name}'."
         )
     _validate_repo_url(host.name, effective_repo, host.allowed_repo_prefixes)
+    action_label = f"Stack sync '{stack}'"
+    if clean_services:
+        action_label = f"{action_label} (services: {', '.join(clean_services)})"
     _require_confirm(
         host,
         mode,
-        f"Stack sync '{stack}'",
+        action_label,
         confirm,
         tool="stack_sync",
         target=stack,

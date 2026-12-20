@@ -465,6 +465,78 @@ def test_stack_apply_down_no_volumes_and_readonly(env) -> None:
         assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
 
 
+def test_stack_apply_services_scoping_and_guards(env) -> None:
+    # Single and multiple services across compose actions.
+    r_up, log_up = call(env, "stack-apply app up-build service=api service=worker")
+    assert r_up.returncode == 0, r_up.stderr
+    cmds_up = [line for line in log_up.splitlines() if line.startswith("docker compose")]
+    assert cmds_up == [
+        "docker compose config --quiet",
+        "docker compose up -d --build api worker",
+        "docker compose ps",
+    ]
+
+    env["log"].write_text("")
+    r_build, log_build = call(env, "stack-apply app build service=api")
+    assert r_build.returncode == 0, r_build.stderr
+    assert [line for line in log_build.splitlines() if line.startswith("docker compose")] == [
+        "docker compose config --quiet",
+        "docker compose build api",
+    ]
+
+    env["log"].write_text("")
+    r_restart, log_restart = call(env, "stack-apply app restart service=api service=web")
+    assert r_restart.returncode == 0, r_restart.stderr
+    assert [line for line in log_restart.splitlines() if line.startswith("docker compose")] == [
+        "docker compose restart api web",
+        "docker compose ps",
+    ]
+
+    env["log"].write_text("")
+    r_pull_up = subprocess.run(
+        [BASH, str(env["script"])],
+        env={
+            "PATH": f"{env['bin']}:/usr/bin:/bin",
+            "FAKE_LOG": str(env["log"]),
+            "USER": "tester",
+            "SSH_ORIGINAL_COMMAND": "stack-apply app pull-up with-auth service=api",
+        },
+        input='{"auths":{}}',
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    log_pull_up = env["log"].read_text()
+    assert r_pull_up.returncode == 0, r_pull_up.stderr
+    assert [line for line in log_pull_up.splitlines() if line.startswith("docker compose")] == [
+        "docker compose config --quiet",
+        "docker compose pull api",
+        "docker compose up -d api",
+        "docker compose ps",
+    ]
+
+    fake_git = env["bin"] / "git"
+    fake_git.write_text('#!/usr/bin/env bash\necho "git $*" >> "$FAKE_LOG"\nexit 0\n')
+    fake_git.chmod(0o755)
+    env["log"].write_text("")
+    r_deploy, log_deploy = call(env, "stack-apply app deploy service=api")
+    assert r_deploy.returncode == 0, r_deploy.stderr
+    assert "docker compose up -d --build api" in log_deploy
+
+    # Guards: down rejects service=, duplicates/invalid identifiers/unknown options fail closed.
+    r_down, _ = call(env, "stack-apply app down service=api")
+    assert r_down.returncode != 0 and "not supported for action down" in r_down.stderr
+
+    r_dup, _ = call(env, "stack-apply app up-build service=api service=api")
+    assert r_dup.returncode != 0 and "duplicate service" in r_dup.stderr
+
+    r_bad, _ = call(env, "stack-apply app up-build service=-flag")
+    assert r_bad.returncode != 0 and "invalid identifier" in r_bad.stderr
+
+    r_opt, _ = call(env, "stack-apply app up-build --build")
+    assert r_opt.returncode != 0 and "unsupported stack-apply option" in r_opt.stderr
+
+
 
 def test_vitals_filters_virtual_filesystems(env) -> None:
     _, log = call(env, "vitals")
@@ -1557,6 +1629,35 @@ def test_stack_sync_real_git_and_guards(env, tmp_path) -> None:
     assert compose_cmds == [
         "docker compose config --quiet",
         "docker compose up -d --build",
+        "docker compose ps",
+    ]
+
+    # service= scoping works in build mode and fails closed in pull-only / invalid cases.
+    r_svc_pull, _ = _call_bootstrap(
+        env, "stack-sync syncapp main pull-only service=web", stdin_bytes=bundle_v3.read_bytes()
+    )
+    assert r_svc_pull.returncode != 0 and "only supported when mode is build" in r_svc_pull.stderr
+
+    r_svc_dup, _ = _call_bootstrap(
+        env, "stack-sync syncapp main build service=web service=web", stdin_bytes=bundle_v3.read_bytes()
+    )
+    assert r_svc_dup.returncode != 0 and "duplicate service" in r_svc_dup.stderr
+
+    r_svc_bad, _ = _call_bootstrap(
+        env, "stack-sync syncapp main build service=-bad", stdin_bytes=bundle_v3.read_bytes()
+    )
+    assert r_svc_bad.returncode != 0 and "invalid identifier" in r_svc_bad.stderr
+
+    env["log"].write_text("")
+    r_svc_build, log_svc_build = _call_bootstrap(
+        env,
+        "stack-sync syncapp main build service=web service=worker",
+        stdin_bytes=bundle_v3.read_bytes(),
+    )
+    assert r_svc_build.returncode == 0, r_svc_build.stderr
+    assert [line for line in log_svc_build.splitlines() if line.startswith("docker compose")] == [
+        "docker compose config --quiet",
+        "docker compose up -d --build web worker",
         "docker compose ps",
     ]
 

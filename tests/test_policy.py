@@ -2,6 +2,7 @@ import pytest
 
 from infra_agent_mcp.policy import (
     _GIT_BUNDLE_MAX_BYTES,
+    _MAX_COMPOSE_SERVICES,
     HostConfig,
     PolicyError,
     check_docker_prune,
@@ -20,6 +21,7 @@ from infra_agent_mcp.policy import (
     load_hosts,
     redact_secrets,
     validate_identifier,
+    validate_services,
     validate_snapshot_name,
     validate_vacuum_size,
     validate_vacuum_time,
@@ -231,6 +233,46 @@ def test_stack_apply_build_up_build_deploy_and_down_policy() -> None:
         check_stack_apply(op, "other", "deploy", confirm=True)
     with pytest.raises(PolicyError, match="Unsupported"):
         check_stack_apply(op, "app", "nuke", confirm=True)
+
+
+def test_validate_services_and_stack_scoping_policy() -> None:
+    op = HostConfig(
+        name="w",
+        ssh_host="w",
+        tier="operational",
+        allowed_stacks=("app",),
+        stack_repos={"app": "https://github.com/org/app.git"},
+    )
+
+    assert validate_services(None) == ()
+    assert validate_services([]) == ()
+    assert validate_services(["api", "worker", "api"]) == ("api", "worker")
+
+    # Reject string instead of list so callers cannot accidentally iterate characters.
+    with pytest.raises(PolicyError, match="must be a list"):
+        validate_services("api")  # type: ignore[arg-type]
+
+    for bad in (["-build"], ["../etc"], ["api;id"], [123]):
+        with pytest.raises(PolicyError):
+            validate_services(bad)  # type: ignore[arg-type]
+
+    too_many = [f"svc{i}" for i in range(_MAX_COMPOSE_SERVICES + 1)]
+    with pytest.raises(PolicyError, match="Too many services"):
+        validate_services(too_many)
+
+    assert check_stack_apply(op, "app", "up-build", confirm=False, services=["api", "worker"]) == (
+        "api",
+        "worker",
+    )
+    with pytest.raises(PolicyError, match="action='down'"):
+        check_stack_apply(op, "app", "down", confirm=True, services=["api"])
+
+    assert (
+        check_stack_sync(op, "app", build=True, services=["api", "worker"])
+        == "https://github.com/org/app.git"
+    )
+    with pytest.raises(PolicyError, match="build=False"):
+        check_stack_sync(op, "app", build=False, services=["api"])
 
 
 def test_stack_rollback_policy() -> None:

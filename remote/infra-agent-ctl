@@ -24,6 +24,8 @@ DOCKER_AUTH_MAX_BYTES=16384
 # INVARIANT: byte cap and timeout bounds must stay identical to host_exec in policy.py.
 HOST_EXEC_MAX_BYTES=16384
 HOST_EXEC_TIMEOUT_MAX=180
+# INVARIANT: cap must stay identical to _MAX_COMPOSE_SERVICES in policy.py.
+MAX_COMPOSE_SERVICES=32
 # INVARIANT: pinned raw URL; never accept a URL from SSH_ORIGINAL_COMMAND so ForceCommand cannot be bypassed.
 SELF_UPDATE_URL="https://raw.githubusercontent.com/ye-sandbox/infra-agent-mcp/main/remote/infra-agent-ctl"
 
@@ -1112,17 +1114,41 @@ case "$subcmd" in
 
     stack-apply)
         require_writable
-        [[ ${#args[@]} -eq 3 || ${#args[@]} -eq 4 ]] || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth]"
+        (( ${#args[@]} >= 3 )) || fail "usage: stack-apply <stack> <pull|up|restart|pull-up|build|up-build|deploy|down> [with-auth] [service=<name> ...]"
         stack_dir=$(resolve_stack_dir "${args[1]}")
         action="${args[2]}"
         case "$action" in
             pull|up|restart|pull-up|build|up-build|deploy|down) ;;
             *) fail "unsupported stack-apply action: $action" ;;
         esac
-        auth_flag="${args[3]:-}"
+        auth_flag=""
+        svc_args=()
+        for opt in "${args[@]:3}"; do
+            case "$opt" in
+                with-auth)
+                    [[ -z "$auth_flag" ]] || fail "duplicate stack-apply option: with-auth"
+                    auth_flag="with-auth"
+                    ;;
+                service=*)
+                    svc="${opt#service=}"
+                    validate_ident "$svc"
+                    for existing_svc in ${svc_args[@]+"${svc_args[@]}"}; do
+                        [[ "$existing_svc" != "$svc" ]] || fail "duplicate service: $svc"
+                    done
+                    svc_args+=("$svc")
+                    (( ${#svc_args[@]} <= MAX_COMPOSE_SERVICES )) || fail "too many services (max ${MAX_COMPOSE_SERVICES})"
+                    ;;
+                *)
+                    fail "unsupported stack-apply option: $opt"
+                    ;;
+            esac
+        done
         if [[ -n "$auth_flag" ]]; then
-            [[ "$auth_flag" == "with-auth" ]] || fail "unsupported stack-apply option: $auth_flag"
             [[ "$action" == "pull" || "$action" == "pull-up" ]] || fail "with-auth is only supported for pull and pull-up"
+        fi
+        # INVARIANT: mirrored in policy.py; `docker compose down` does not accept service names.
+        if (( ${#svc_args[@]} > 0 )) && [[ "$action" == "down" ]]; then
+            fail "service= is not supported for action down"
         fi
         tmp_docker_cfg=""
         cleanup_docker_auth() {
@@ -1154,20 +1180,20 @@ case "$subcmd" in
         case "$action" in
             pull)
                 if [[ -n "$tmp_docker_cfg" ]]; then
-                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull
+                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull ${svc_args[@]+"${svc_args[@]}"}
                     cleanup_docker_auth
                     tmp_docker_cfg=""
                 else
-                    docker compose pull
+                    docker compose pull ${svc_args[@]+"${svc_args[@]}"}
                 fi
                 ;;
             up)
                 docker compose config --quiet
-                docker compose up -d
+                docker compose up -d ${svc_args[@]+"${svc_args[@]}"}
                 docker compose ps
                 ;;
             restart)
-                docker compose restart
+                docker compose restart ${svc_args[@]+"${svc_args[@]}"}
                 docker compose ps
                 ;;
             pull-up)
@@ -1175,24 +1201,24 @@ case "$subcmd" in
                 # or pull never reaches `up -d` and running containers stay untouched.
                 docker compose config --quiet
                 if [[ -n "$tmp_docker_cfg" ]]; then
-                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull
+                    DOCKER_CONFIG="$tmp_docker_cfg" docker compose pull ${svc_args[@]+"${svc_args[@]}"}
                     cleanup_docker_auth
                     tmp_docker_cfg=""
                 else
-                    docker compose pull
+                    docker compose pull ${svc_args[@]+"${svc_args[@]}"}
                 fi
-                docker compose up -d
+                docker compose up -d ${svc_args[@]+"${svc_args[@]}"}
                 docker compose ps
                 ;;
             build)
                 # INVARIANT: validate compose config before building images.
                 docker compose config --quiet
-                docker compose build
+                docker compose build ${svc_args[@]+"${svc_args[@]}"}
                 ;;
             up-build)
                 # INVARIANT: set -e aborts on failed config check before building/recreating.
                 docker compose config --quiet
-                docker compose up -d --build
+                docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
                 docker compose ps
                 ;;
             deploy)
@@ -1207,7 +1233,7 @@ case "$subcmd" in
                 [[ -n "$git_root" ]] || git_root="$stack_dir"
                 GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="$git_ssh_cmd" git_in_stack "$git_root" pull --ff-only
                 docker compose config --quiet
-                docker compose up -d --build
+                docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
                 docker compose ps
                 ;;
             down)
@@ -1223,13 +1249,34 @@ case "$subcmd" in
 
     stack-sync)
         require_writable
-        [[ ${#args[@]} -eq 4 ]] || fail "usage: stack-sync <stack> <branch> <build|pull-only>"
+        (( ${#args[@]} >= 4 )) || fail "usage: stack-sync <stack> <branch> <build|pull-only> [service=<name> ...]"
         stack="${args[1]}"
         branch="${args[2]}"
         mode="${args[3]}"
         validate_ident "$stack"
         validate_ident "$branch"
         [[ "$mode" == "build" || "$mode" == "pull-only" ]] || fail "unsupported stack-sync mode: $mode (use build or pull-only)"
+        svc_args=()
+        for opt in "${args[@]:4}"; do
+            case "$opt" in
+                service=*)
+                    svc="${opt#service=}"
+                    validate_ident "$svc"
+                    for existing_svc in ${svc_args[@]+"${svc_args[@]}"}; do
+                        [[ "$existing_svc" != "$svc" ]] || fail "duplicate service: $svc"
+                    done
+                    svc_args+=("$svc")
+                    (( ${#svc_args[@]} <= MAX_COMPOSE_SERVICES )) || fail "too many services (max ${MAX_COMPOSE_SERVICES})"
+                    ;;
+                *)
+                    fail "unsupported stack-sync option: $opt"
+                    ;;
+            esac
+        done
+        # INVARIANT: mirrored in policy.py; pull-only mode skips docker compose.
+        if (( ${#svc_args[@]} > 0 )) && [[ "$mode" != "build" ]]; then
+            fail "service= is only supported when mode is build"
+        fi
         stack_dir=$(resolve_stack_dir "$stack")
         git_root=$(resolve_git_root "$stack_dir" || true)
         [[ -n "$git_root" ]] || fail "stack '${stack}' is not a git repository (${stack_dir})"
@@ -1249,7 +1296,7 @@ case "$subcmd" in
         git_in_stack "$git_root" merge --ff-only FETCH_HEAD
         if [[ "$mode" == "build" ]]; then
             docker compose config --quiet
-            docker compose up -d --build
+            docker compose up -d --build ${svc_args[@]+"${svc_args[@]}"}
             docker compose ps
         else
             git_in_stack "$git_root" status -sb

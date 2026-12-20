@@ -75,11 +75,12 @@ If `<stack>` is not yet registered in remote `stacks.conf`:
 ## Step 3: Check Updates, Plan & Apply (`stack_updates`, `stack_plan`, `stack_sync`, `stack_apply`)
 
 1. Run `stack_updates(host=<host>, check_registry=<True for GHCR>)` to inspect git/image drift (`hosts.yaml` `stack_repos` resolves `no-auth(<sha>)` rows locally) and `stack_plan(host=<host>, stack=<stack>)` to inspect `git status -sb`, `docker compose config --quiet`, and `docker compose ps` without mutating.
-2. Choose the minimal update action:
-   - **`stack_sync(host=<host>, stack=<stack>, branch="main", repo_url=<optional if in stack_repos>, build=True, confirm=...)`** (Zero-key bundle workflow): packages local repo into a `git bundle`, verifies and fast-forwards on the VM (`merge --ff-only`), and runs `docker compose config --quiet` -> `up -d --build` -> `ps` (`180s` timeout).
-   - **`stack_apply(..., action="pull-up")`** (GHCR / prebuilt registry images): runs `docker compose config --quiet` -> `docker compose pull` -> `docker compose up -d`.
-   - **`stack_apply(..., action="up-build")`** (local Dockerfile changes without git sync): runs `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
-   - **`stack_apply(..., action="deploy")`** (legacy VM deploy-key repo): runs `git pull --ff-only` -> `docker compose config --quiet` -> `docker compose up -d --build` -> `docker compose ps` (`180s` timeout).
+2. Choose the minimal update action (and pass `services=["<svc>", ...]` whenever only specific services in a multi-service stack changed so unrelated services are not rebuilt or restarted):
+   - **`stack_sync(host=<host>, stack=<stack>, branch="main", repo_url=<optional if in stack_repos>, build=True, services=<optional list>, confirm=...)`** (Zero-key bundle workflow): packages local repo into a `git bundle`, verifies and fast-forwards on the VM (`merge --ff-only`), and runs `docker compose config --quiet` -> `up -d --build [services...]` -> `ps` (`180s` timeout). Do not pass `services` with `build=False`.
+   - **`stack_apply(..., action="pull-up", services=<optional list>)`** (GHCR / prebuilt registry images): runs `docker compose config --quiet` -> `docker compose pull [services...]` -> `docker compose up -d [services...]`.
+   - **`stack_apply(..., action="up-build", services=<optional list>)`** (local Dockerfile changes without git sync): runs `docker compose config --quiet` -> `docker compose up -d --build [services...]` -> `docker compose ps` (`180s` timeout).
+   - **`stack_apply(..., action="deploy", services=<optional list>)`** (legacy VM deploy-key repo): runs `git pull --ff-only` -> `docker compose config --quiet` -> `docker compose up -d --build [services...]` -> `docker compose ps` (`180s` timeout).
+   - **Scope rules:** Omit `services` when shared configs/base images/multiple unknown services changed, or with `action="down"` (`docker compose down` applies to the whole stack). Note that Compose still ensures `depends_on` services are running, and `verify=True` checks the whole stack for regressions.
 
 ## Step 4: Verify Deployment (`stack_plan`, `stack_logs`, `service_triage`)
 

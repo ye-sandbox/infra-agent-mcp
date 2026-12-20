@@ -1440,6 +1440,91 @@ def test_mcp_prompts_triage_and_safe_stack_deploy() -> None:
     with pytest.raises(ValueError, match="Invalid stack"):
         run(server.mcp.get_prompt("safe_stack_deploy", {"host": "worker", "stack": "-bad"}))
 
+    deploy_scoped = run(
+        server.mcp.get_prompt(
+            "safe_stack_deploy",
+            {"host": "worker", "stack": "app", "services": "api, worker, api"},
+        )
+    )
+    scoped_text = deploy_scoped.messages[0].content.text
+    assert "services=['api', 'worker']" in scoped_text
+
+    with pytest.raises(ValueError, match="Invalid service"):
+        run(
+            server.mcp.get_prompt(
+                "safe_stack_deploy", {"host": "worker", "stack": "app", "services": "-bad"}
+            )
+        )
+
+    assert "services=" in server.INSTRUCTIONS
+    assert "stack_apply" in server.INSTRUCTIONS and "stack_sync" in server.INSTRUCTIONS
+
+
+def test_stack_tools_with_services(ssh, monkeypatch, tmp_path) -> None:
+    ssh["proc"] = FakeProc(b"ok\n")
+    run(server.stack_apply("worker", "app", "up-build", services=["api", "worker", "api"]))
+    assert ssh["calls"][-1][-1] == "stack-apply app up-build service=api service=worker"
+
+    with pytest.raises(server.PolicyError, match="action='down'"):
+        run(server.stack_apply("worker", "app", "down", confirm=True, services=["api"]))
+
+    with pytest.raises(server.PolicyError, match="Invalid service"):
+        run(server.stack_apply("worker", "app", "restart", services=["-flag"]))
+
+    # With registry auth + services, both tokens are emitted cleanly.
+    monkeypatch.delenv("INFRA_AGENT_REGISTRY_AUTH", raising=False)
+
+    async def fake_auth() -> str:
+        return '{"auths":{"ghcr.io":{"auth":"dXNlcjpwYXNz"}}}'
+
+    monkeypatch.setattr(server, "_resolve_workstation_registry_auth", fake_auth)
+    run(server.stack_apply("worker", "app", "pull-up", services=["api"]))
+    assert ssh["calls"][-1][-1] == "stack-apply app pull-up with-auth service=api"
+
+    # stack_sync forwards service= tokens when build=True and rejects them when build=False.
+    async def fake_bundle(repo_url: str, branch: str = "main") -> bytes:
+        return b"BUNDLE"
+
+    monkeypatch.setattr(server, "_create_local_git_bundle", fake_bundle)
+    run(
+        server.stack_sync(
+            "worker",
+            "app",
+            branch="main",
+            repo_url="git@github.com:org/app.git",
+            build=True,
+            services=["api", "worker"],
+        )
+    )
+    assert ssh["calls"][-1][-1] == "stack-sync app main build service=api service=worker"
+
+    with pytest.raises(server.PolicyError, match="build=False"):
+        run(
+            server.stack_sync(
+                "worker",
+                "app",
+                branch="main",
+                repo_url="git@github.com:org/app.git",
+                build=False,
+                services=["api"],
+            )
+        )
+
+    # stack_deploy_app forwards services to stack-apply.
+    env_file = tmp_path / "svc.env"
+    env_file.write_text("PORT=8080\n", encoding="utf-8")
+    run(
+        server.stack_deploy_app(
+            host="worker",
+            stack="app",
+            env_file=str(env_file),
+            action="up-build",
+            verify=False,
+            services=["api", "worker"],
+        )
+    )
+    assert ssh["calls"][-1][-1] == "stack-apply app up-build service=api service=worker"
+
 
 def test_host_exec_tool(ssh) -> None:
     ssh["proc"] = FakeProc(b"API_KEY=secret123\nuptime ok\n")
