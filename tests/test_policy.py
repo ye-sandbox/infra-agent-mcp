@@ -12,6 +12,7 @@ from infra_agent_mcp.policy import (
     check_pve_notes_set,
     check_pve_snapshot_action,
     check_pve_snapshot_gc,
+    check_pve_tags_set,
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
@@ -19,8 +20,10 @@ from infra_agent_mcp.policy import (
     check_stack_sync,
     check_unit_restart,
     load_hosts,
+    parse_pve_tags_output,
     redact_secrets,
     validate_identifier,
+    validate_pve_tags,
     validate_services,
     validate_snapshot_name,
     validate_vacuum_size,
@@ -466,6 +469,93 @@ def test_vm_profile_template_is_notes_compatible() -> None:
     template = (Path(__file__).resolve().parents[1] / "profiles" / "TEMPLATE.md").read_text(encoding="utf-8")
     host = HostConfig(name="pve", ssh_host="pve", tier="operational", allowed_vmids=(101,))
     check_pve_notes_set(host, 101, template, confirm=False)
+
+
+def test_validate_pve_tags_and_parse() -> None:
+    assert validate_pve_tags(["docker", "apps", "docker", "operational"]) == (
+        "apps",
+        "docker",
+        "operational",
+    )
+    assert validate_pve_tags(["profile-docker", "13", "v1.0_beta"]) == (
+        "13",
+        "profile-docker",
+        "v1.0_beta",
+    )
+    assert parse_pve_tags_output("Docker;apps; \n") == frozenset({"docker", "apps"})
+    assert parse_pve_tags_output("\n") == frozenset()
+
+    for bad in (
+        [],
+        ["Docker"],
+        ["has space"],
+        ["semi;colon"],
+        ["-leading"],
+        ["bad..dot"],
+        ["a" * 41],
+        [""],
+        [f"t{i}" for i in range(13)],
+    ):
+        with pytest.raises(PolicyError):
+            validate_pve_tags(bad)
+
+
+def test_pve_tags_set_policy(monkeypatch) -> None:
+    monkeypatch.setenv("INFRA_AGENT_MODE", "standard")
+    mk = lambda tier: HostConfig("pve", "pve", tier, (), (), allowed_vmids=(101,))  # noqa: E731
+
+    assert check_pve_tags_set(mk("operational"), 101, ["docker", "apps"], mode="merge") == (
+        "apps",
+        "docker",
+    )
+    assert check_pve_tags_set(mk("operational"), 101, ["apps"], mode="remove") == ("apps",)
+    # Facilitator mode (standard) allows direct mutations on non-sensitive hosts.
+    check_pve_tags_set(mk("operational"), 101, ["docker"], mode="replace", confirm=False)
+    check_pve_tags_set(mk("critical"), 101, ["apps"], mode="merge", confirm=False)
+
+    # supervised mode enforces always_confirm for replace, tofu guests, and removing tofu.
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    with pytest.raises(PolicyError, match="CHANGE_REQUEST:.*tags_replace"):
+        check_pve_tags_set(mk("operational"), 101, ["docker"], mode="replace", confirm=False)
+    check_pve_tags_set(mk("operational"), 101, ["docker"], mode="replace", confirm=True)
+
+    with pytest.raises(PolicyError, match="tofu"):
+        check_pve_tags_set(
+            mk("operational"),
+            101,
+            ["apps"],
+            mode="merge",
+            confirm=False,
+            current_tags=frozenset({"docker", "tofu"}),
+        )
+    check_pve_tags_set(
+        mk("operational"),
+        101,
+        ["apps"],
+        mode="merge",
+        confirm=True,
+        current_tags=frozenset({"docker", "tofu"}),
+    )
+
+    with pytest.raises(PolicyError, match="tofu"):
+        check_pve_tags_set(mk("operational"), 101, ["tofu"], mode="remove", confirm=False)
+
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_tags_set(mk("critical"), 101, ["apps"], mode="merge", confirm=False)
+    with pytest.raises(PolicyError, match="confirm=True"):
+        check_pve_tags_set(mk("operational"), 101, ["apps"], mode="merge", confirm=False)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "standard")
+    with pytest.raises(PolicyError, match="sensitive"):
+        check_pve_tags_set(mk("sensitive"), 101, ["apps"], mode="merge", confirm=True)
+    with pytest.raises(PolicyError, match="allowed_vmids"):
+        check_pve_tags_set(mk("operational"), 999, ["apps"], mode="merge", confirm=True)
+    with pytest.raises(PolicyError, match="Unsupported tag mode"):
+        check_pve_tags_set(mk("operational"), 101, ["apps"], mode="append", confirm=True)
+
+    monkeypatch.setenv("INFRA_AGENT_MODE", "observer")
+    with pytest.raises(PolicyError, match="observer"):
+        check_pve_tags_set(mk("operational"), 101, ["apps"], mode="merge", confirm=True)
 
 
 def test_load_hosts_stack_roots_and_repo_prefixes(tmp_path) -> None:

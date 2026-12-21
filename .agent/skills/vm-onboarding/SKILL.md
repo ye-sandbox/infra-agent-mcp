@@ -18,7 +18,8 @@ Use this playbook when onboarding a brand-new or undocumented Proxmox VM/LXC int
 1. Confirm target `<ssh-alias>`, Proxmox MCP host `<pve-host>`, and `<vmid>`.
 2. Run read-only MCP checks on `<pve-host>` first:
    - `list_hosts()` to verify `<pve-host>` tier and whether `<vmid>` is in `allowed_vmids`.
-   - `pve_status(host=<pve-host>)` to confirm guest type (`qemu` vs `lxc`), status, and storage backend.
+   - `pve_status(host=<pve-host>)` to confirm guest type (`qemu` vs `lxc`), status, tags, and storage backend.
+   - `pve_tags_get(host=<pve-host>, vmid=<vmid>)` to inspect existing flat Proxmox tags.
    - `pve_notes_get(host=<pve-host>, vmid=<vmid>)` to inspect any existing operator notes before overwriting.
    - `pve_snapshot_list(host=<pve-host>, vmid=<vmid>)` to note existing human/backup snapshots and confirm snapshot support.
 
@@ -59,6 +60,10 @@ If any command requires `sudo` (e.g., `ufw status` or `docker ps`), use read-onl
    - On `operational` PVE hosts: call `pve_notes_set(host=<pve-host>, vmid=<vmid>, notes=<profile>)`.
    - On `critical` PVE hosts: present a brief diff/summary against prior `pve_notes_get` output and obtain explicit confirmation before calling `pve_notes_set(..., confirm=True)`.
 3. Verify round-trip readability with `pve_notes_get(host=<pve-host>, vmid=<vmid>)`.
+4. Ensure Proxmox tags follow the flat lowercase standard (`tier`, `management`, `runtime`, `workload`; optional flags only when notable; max 12 tags / 40 chars each):
+   - Use `pve_tags_set(host=<pve-host>, vmid=<vmid>, tags=[...], mode="merge")` to avoid dropping existing tags.
+   - Do not put IPs, ports, stacks, versions, dates, or secrets in tags — those belong in `pve_notes_set`.
+   - Guests tagged `tofu` are managed by `iac/proxmox/` (require `confirm=True` and prefer updating `terraform.tfvars` instead of drifting live).
 
 ## Step 5: Optional `infra-agent-ctl` Bootstrap (Token Savings)
 

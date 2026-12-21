@@ -13,6 +13,8 @@ VMIDS_CONFIG="/etc/infra-agent-ctl/vmids.conf"
 GIT_DEPLOY_KEY="/etc/infra-agent-ctl/git_deploy_key"
 # INVARIANT: byte cap must stay identical to _PVE_NOTES_MAX_BYTES in policy.py.
 PVE_NOTES_MAX_BYTES=16384
+# INVARIANT: count cap and regex in validate_pve_tag() must stay identical to policy.py.
+PVE_TAGS_MAX_COUNT=12
 # INVARIANT: byte cap must stay identical to _COMPOSE_YAML_MAX_BYTES in policy.py.
 COMPOSE_YAML_MAX_BYTES=65536
 # INVARIANT: byte cap must stay identical to _GIT_BUNDLE_MAX_BYTES in policy.py.
@@ -586,6 +588,40 @@ require_vmid_allowed() {
     grep -qxF -- "$1" "$VMIDS_CONFIG" || fail "vmid '$1' not in allowlist"
 }
 
+# INVARIANT: must stay identical to _PVE_TAG_RE in policy.py (flat lowercase, max 40 chars, no '..').
+validate_pve_tag() {
+    local tag="$1"
+    if [[ ! "$tag" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || [[ "$tag" == *".."* ]]; then
+        fail "invalid tag: '$tag'"
+    fi
+}
+
+read_pve_guest_tags() {
+    local guest_tool="$1" vmid="$2"
+    # INVARIANT: emit ONLY the tags line (never full guest config) and consume all
+    # lines in awk so set -o pipefail cannot trip on SIGPIPE from early exit.
+    "$guest_tool" config "$vmid" | awk '!found && /^tags:[[:space:]]*/ { sub(/^tags:[[:space:]]*/, ""); print; found=1 }'
+}
+
+pve_guest_tags_summary() {
+    if [[ ! -d /etc/pve/qemu-server && ! -d /etc/pve/lxc ]]; then
+        echo "(skipped: /etc/pve not available)"
+        return 0
+    fi
+    local f kind vmid name tags
+    for f in /etc/pve/qemu-server/*.conf /etc/pve/lxc/*.conf; do
+        [[ -f "$f" ]] || continue
+        case "$f" in
+            */qemu-server/*) kind="vm" ;;
+            *) kind="ct" ;;
+        esac
+        vmid=$(basename "$f" .conf)
+        name=$(awk '/^(name|hostname):[[:space:]]*/ { sub(/^(name|hostname):[[:space:]]*/, ""); print; exit }' "$f")
+        tags=$(awk '/^tags:[[:space:]]*/ { sub(/^tags:[[:space:]]*/, ""); print; exit }' "$f")
+        printf '%s\t%s\t%s\t%s\n' "$kind" "$vmid" "${name:--}" "${tags:--}"
+    done
+}
+
 require_writable() {
     if [[ -f "$MODE_FILE" ]] && [[ "$(tr -d '[:space:]' < "$MODE_FILE")" == "readonly" ]]; then
         fail "host is in readonly mode ($MODE_FILE); mutation blocked"
@@ -717,6 +753,8 @@ case "$subcmd" in
     pve-status)
         optional_section "VMS (qm list)" qm list
         optional_section "CONTAINERS (pct list)" pct list
+        echo "=== GUEST TAGS ==="
+        pve_guest_tags_summary
         optional_section "STORAGE (pvesm status)" pvesm status
         optional_section "ZFS HEALTH (zpool status -x)" zpool status -x
         ;;
@@ -978,6 +1016,89 @@ case "$subcmd" in
         # parsed as CLI flags by qm/pct Getopt::Long.
         "$guest_tool" set "$vmid" "--description=${notes}"
         echo "notes updated for vmid ${vmid} (${notes_bytes} bytes)"
+        ;;
+
+    pve-tags-get)
+        [[ ${#args[@]} -eq 2 ]] || fail "usage: pve-tags-get <vmid>"
+        vmid="${args[1]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        guest_tool=$(detect_pve_guest "$vmid")
+        read_pve_guest_tags "$guest_tool" "$vmid"
+        ;;
+
+    pve-tags-set)
+        [[ ${#args[@]} -eq 4 ]] || fail "usage: pve-tags-set <vmid> <merge|replace|remove> <tag1;tag2;...>"
+        require_writable
+        vmid="${args[1]}"
+        tag_mode="${args[2]}"
+        raw_tags="${args[3]}"
+        validate_vmid "$vmid"
+        vmid=$((10#$vmid))
+        require_vmid_allowed "$vmid"
+        case "$tag_mode" in
+            merge|replace|remove) ;;
+            *) fail "invalid tag mode: '$tag_mode' (use merge, replace, or remove)" ;;
+        esac
+        [[ -n "$raw_tags" ]] || fail "tags payload is empty"
+        IFS=';' read -r -a req_tags <<< "$raw_tags"
+        # Preserve trailing empty segment check (bash read drops trailing delimiter).
+        [[ "$raw_tags" != *";" ]] || fail "invalid tag: trailing semicolon"
+        [[ ${#req_tags[@]} -le $PVE_TAGS_MAX_COUNT ]] || fail "too many tags (max ${PVE_TAGS_MAX_COUNT})"
+        for t in "${req_tags[@]}"; do
+            validate_pve_tag "$t"
+        done
+        guest_tool=$(detect_pve_guest "$vmid")
+        current_raw=$(read_pve_guest_tags "$guest_tool" "$vmid")
+        cur_tags=()
+        if [[ -n "$current_raw" ]]; then
+            IFS=';' read -r -a cur_tags <<< "$current_raw"
+        fi
+        next_list=()
+        case "$tag_mode" in
+            merge)
+                for t in "${cur_tags[@]}"; do
+                    t="${t#"${t%%[![:space:]]*}"}"
+                    t="${t%"${t##*[![:space:]]}"}"
+                    [[ -n "$t" ]] && next_list+=("${t,,}")
+                done
+                for t in "${req_tags[@]}"; do
+                    next_list+=("$t")
+                done
+                ;;
+            replace)
+                for t in "${req_tags[@]}"; do
+                    next_list+=("$t")
+                done
+                ;;
+            remove)
+                for t in "${cur_tags[@]}"; do
+                    t="${t#"${t%%[![:space:]]*}"}"
+                    t="${t%"${t##*[![:space:]]}"}"
+                    [[ -z "$t" ]] && continue
+                    t_low="${t,,}"
+                    drop=0
+                    for r in "${req_tags[@]}"; do
+                        if [[ "$t_low" == "$r" ]]; then
+                            drop=1
+                            break
+                        fi
+                    done
+                    (( drop == 0 )) && next_list+=("$t_low")
+                done
+                ;;
+        esac
+        if (( ${#next_list[@]} > 0 )); then
+            mapfile -t sorted_tags < <(printf '%s\n' "${next_list[@]}" | LC_ALL=C sort -u)
+            [[ ${#sorted_tags[@]} -le $PVE_TAGS_MAX_COUNT ]] || fail "resulting tag count (${#sorted_tags[@]}) exceeds max ${PVE_TAGS_MAX_COUNT}"
+            new_tags=$(printf '%s;' "${sorted_tags[@]}")
+            new_tags="${new_tags%;}"
+            "$guest_tool" set "$vmid" "--tags=${new_tags}"
+            echo "tags updated for vmid ${vmid} (${tag_mode}): ${new_tags}"
+        else
+            "$guest_tool" set "$vmid" --delete tags
+            echo "tags cleared for vmid ${vmid} (${tag_mode})"
+        fi
         ;;
 
     docker-logs)

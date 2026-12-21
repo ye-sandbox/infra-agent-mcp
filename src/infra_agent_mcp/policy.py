@@ -59,6 +59,12 @@ _SNAPSHOT_GC_KEEP_MAX = 50
 # INVARIANT: byte cap must stay identical to PVE_NOTES_MAX_BYTES in remote/infra-agent-ctl.
 _PVE_NOTES_MAX_BYTES = 16_384
 
+# INVARIANT: tag regex, count cap, and modes must stay identical to pve-tags-set in remote/infra-agent-ctl;
+# flat lowercase tags match Proxmox UI/OpenTofu normalization and forbid ';' / leading '-' injection.
+_PVE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+_PVE_TAGS_MAX_COUNT = 12
+_PVE_TAGS_MODES = ("merge", "replace", "remove")
+
 # INVARIANT: byte cap must stay identical to COMPOSE_YAML_MAX_BYTES in remote/infra-agent-ctl.
 _COMPOSE_YAML_MAX_BYTES = 65_536
 
@@ -1241,6 +1247,85 @@ def check_pve_snapshot_gc(
         review_tool="pve_snapshot_list",
         review_hint=" after reviewing pve_snapshot_list",
     )
+
+
+def validate_pve_tags(tags: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Validate, deduplicate, and sort flat lowercase Proxmox guest tags."""
+    if not isinstance(tags, (list, tuple)) or not tags:
+        raise PolicyError(
+            "Tags must be a non-empty list of lowercase flat strings "
+            "(e.g. ['operational', 'manual', 'docker', 'apps'])."
+        )
+    normalized: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str) or not _PVE_TAG_RE.match(raw) or ".." in raw:
+            raise PolicyError(
+                f"Invalid Proxmox tag: {raw!r}. Use flat lowercase tags matching "
+                "^[a-z0-9][a-z0-9._-]{0,39}$ without '..' (e.g. 'critical', 'docker', 'apps')."
+            )
+        normalized.add(raw)
+    if len(normalized) > _PVE_TAGS_MAX_COUNT:
+        raise PolicyError(
+            f"Too many tags ({len(normalized)}); maximum is {_PVE_TAGS_MAX_COUNT} per guest."
+        )
+    return tuple(sorted(normalized))
+
+
+def parse_pve_tags_output(raw: str) -> frozenset[str]:
+    """Parse a Proxmox `;`-separated tag line (from pve-tags-get) into a frozenset."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return frozenset()
+    return frozenset(part.strip().lower() for part in cleaned.split(";") if part.strip())
+
+
+def check_pve_tags_set(
+    host: HostConfig,
+    vmid: int,
+    tags: list[str] | tuple[str, ...],
+    mode: str = "merge",
+    confirm: bool = False,
+    *,
+    current_tags: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Enforce tier, allowlist, tag syntax, and OpenTofu drift guard for Proxmox guest tags."""
+    validate_vmid(vmid)
+    if mode not in _PVE_TAGS_MODES:
+        allowed_modes = ", ".join(_PVE_TAGS_MODES)
+        raise PolicyError(f"Unsupported tag mode: '{mode}' (use {allowed_modes}).")
+    op_mode = _check_writable(host, "VM tag mutations")
+    if host.allowed_vmids and vmid not in host.allowed_vmids:
+        allowed = ", ".join(str(v) for v in host.allowed_vmids)
+        raise PolicyError(
+            f"VMID {vmid} is not in allowed_vmids for host '{host.name}' (allowed: {allowed})."
+        )
+    normalized = validate_pve_tags(tags)
+    # INVARIANT: keep OpenTofu-managed guests (tag 'tofu') outside ignore_changes and require
+    # explicit confirm=True before mutating their tags, plus on 'replace' (drops existing tags).
+    is_tofu_guest = current_tags is not None and "tofu" in current_tags
+    removes_tofu = mode == "remove" and "tofu" in normalized
+    always_confirm = mode == "replace" or is_tofu_guest or removes_tofu
+    if is_tofu_guest:
+        label = "VM tag update on OpenTofu-managed guest (tag 'tofu' — may drift from iac/proxmox/)"
+    elif removes_tofu:
+        label = "VM tag removal of 'tofu' marker"
+    elif mode == "replace":
+        label = "VM tag replace (overwrites all existing tags)"
+    else:
+        label = f"VM tag {mode}"
+    _require_confirm(
+        host,
+        op_mode,
+        label,
+        confirm,
+        tool="pve_tags_set",
+        target=str(vmid),
+        action=f"tags_{mode}",
+        always_confirm=always_confirm,
+        review_tool="pve_tags_get",
+        review_hint=" after reviewing pve_tags_get",
+    )
+    return normalized
 
 
 def check_pve_notes_set(host: HostConfig, vmid: int, notes: str, confirm: bool) -> None:

@@ -8,7 +8,7 @@
 - **SSH Alias:** `<ssh-alias>`
 - **Proxmox:** host `<pve-host>` | VMID `<vmid>` | type `<qemu|lxc>`
 - **Tier / Role:** `<operational|critical|sensitive>` | `<role>`
-- **Tags:** `<tag1, tag2>`
+- **Tags:** `<flat lowercase, e.g. operational;manual;docker;apps (tier, management, runtime, workload)>`
 - **Last Verified:** `<YYYY-MM-DD>`
 
 ## OS & Packages

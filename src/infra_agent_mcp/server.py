@@ -45,6 +45,7 @@ from infra_agent_mcp.policy import (
     check_pve_notes_set,
     check_pve_snapshot_action,
     check_pve_snapshot_gc,
+    check_pve_tags_set,
     check_self_update,
     check_stack_apply,
     check_stack_bootstrap,
@@ -55,6 +56,7 @@ from infra_agent_mcp.policy import (
     check_unit_restart,
     get_operation_mode,
     load_hosts,
+    parse_pve_tags_output,
     redact_secrets,
     register_bootstrapped_stack,
     register_generated_host,
@@ -120,6 +122,14 @@ Global mode (INFRA_AGENT_MODE): observer (read-only), supervised (always confirm
 standard (default), autonomous (auto-registers bootstrapped stacks).
 When confirm=True is required, PolicyError includes a structured `CHANGE_REQUEST: {...}` JSON payload.
 Errors list the valid options; correct the call instead of retrying unchanged.
+
+Proxmox tags (flat lowercase, `;`-separated on PVE, max 12 tags / 40 chars each):
+- 4 axes: tier (operational|critical|sensitive), management (tofu|manual|template),
+  runtime (docker|lxc|windows|linux|db|profile-*), workload (1-2 names like gateway, apps, monitoring);
+  optional flags only when notable (lab, dev, gpu, ephemeral, deprecated, backup-skip).
+- Keep IPs, ports, stacks, versions, dates, free text, and secrets in pve_notes_set, never tags.
+- Read current tags via pve_status / pve_tags_get first; default pve_tags_set to mode="merge".
+- Guests tagged 'tofu' are managed by iac/proxmox/ (not ignore_changes) and require confirm=True.
 """
 
 mcp = FastMCP("infra-agent-mcp", instructions=INSTRUCTIONS)
@@ -494,6 +504,15 @@ async def pve_notes_get(host: str, vmid: int) -> str:
     # INVARIANT: Proxmox stores description percent-encoded (e.g. %0A, %3D);
     # decode before redacting so encoded key=value secrets are still masked.
     return _truncate(redact_secrets(unquote(raw.rstrip("\r\n"))))
+
+
+@_audited_tool(annotations=_READ)
+async def pve_tags_get(host: str, vmid: int) -> str:
+    """Read Proxmox guest tags (`tags` line from `qm/pct config`, `;`-separated flat lowercase)."""
+    cfg = _get_host(host)
+    validate_vmid(vmid)
+    raw = await _run_remote(cfg, f"pve-tags-get {vmid}")
+    return _truncate(redact_secrets(raw.strip()))
 
 
 @_audited_tool(annotations=_READ)
@@ -1273,6 +1292,46 @@ async def pve_notes_set(
     cfg = _get_host(host)
     check_pve_notes_set(cfg, vmid, notes, confirm)
     return await _run_remote(cfg, f"pve-notes-set {vmid}", stdin_data=notes)
+
+
+@_audited_tool(annotations=_WRITE)
+async def pve_tags_set(
+    host: str,
+    vmid: int,
+    tags: list[str],
+    mode: Literal["merge", "replace", "remove"] = "merge",
+    confirm: bool = False,
+) -> str:
+    """Update flat lowercase tags on a Proxmox guest (`qm/pct set --tags`).
+
+    Standard (4-6 tags/guest; max 12 tags, 40 chars each, `^[a-z0-9][a-z0-9._-]{0,39}$`):
+    - Tier (1): `operational` | `critical` | `sensitive` (mirrors hosts.yaml)
+    - Management (1): `tofu` | `manual` (plus `template` for templates)
+    - Runtime (1-2): `docker`, `lxc`, `windows`, `linux`, `db` (plus `profile-*` from IaC)
+    - Workload (1-2): `gateway`, `monitoring`, `apps`, `agents`, `browser`, `cloudflared`, etc.
+    - Optional flags: `lab`, `dev`, `gpu`, `ephemeral`, `deprecated`, `backup-skip`
+    Put IPs, ports, stacks, versions, dates, free text, and secrets in `pve_notes_set`, never tags.
+
+    Modes:
+    - `merge` (default): preserves existing tags and adds normalized new ones.
+    - `replace`: overwrites all tags (always requires confirm=True).
+    - `remove`: removes only the listed tags (deletes `tags` key if empty).
+
+    Guests carrying the `tofu` tag are managed by `iac/proxmox/` (not ignored by OpenTofu)
+    and trigger `always_confirm` (`confirm=True` in `supervised` mode) to avoid unacknowledged drift.
+    """
+    cfg = _get_host(host)
+    current_tags: frozenset[str] | None = None
+    if not confirm and get_operation_mode() == "supervised" and cfg.tier != "sensitive":
+        validate_vmid(vmid)
+        if not cfg.allowed_vmids or vmid in cfg.allowed_vmids:
+            current_raw = await _run_remote(cfg, f"pve-tags-get {vmid}")
+            current_tags = parse_pve_tags_output(current_raw)
+    normalized = check_pve_tags_set(
+        cfg, vmid, tags, mode=mode, confirm=confirm, current_tags=current_tags
+    )
+    joined = ";".join(normalized)
+    return await _run_remote(cfg, f"pve-tags-set {vmid} {mode} {joined}")
 
 
 @_audited_tool(annotations=_WRITE)

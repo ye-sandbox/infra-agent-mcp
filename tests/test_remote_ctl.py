@@ -622,6 +622,7 @@ def test_pve_status_runs_readonly_listings(env) -> None:
         p.chmod(0o755)
     r, log = call(env, "pve-status")
     assert r.returncode == 0
+    assert "=== GUEST TAGS ===" in r.stdout
     for expected in ("qm list", "pct list", "pvesm status", "zpool status -x"):
         assert expected in log
 
@@ -795,6 +796,9 @@ elif [[ "$1" == config ]]; then
     printf '%s\n' "cores: 2" "memory: 4096" "net0: virtio=AA:BB:CC:DD:EE:FF"
     if [[ -n "${FAKE_PVE_DESC:-}" ]]; then
         printf 'description: %s\n' "$FAKE_PVE_DESC"
+    fi
+    if [[ -n "${FAKE_PVE_TAGS:-}" ]]; then
+        printf 'tags: %s\n' "$FAKE_PVE_TAGS"
     fi
     printf '%s\n' "scsi0: local-lvm:vm-101-disk-0"
 elif [[ "$1" == set && -n "${FAKE_SET_ARG_FILE:-}" ]]; then
@@ -1086,6 +1090,84 @@ def test_pve_notes_set_stdin_and_guardrails(pve_env, tmp_path) -> None:
     (pve_env["conf"] / "vmids.conf").unlink()
     r_noconf, _ = call_pve(pve_env, "pve-notes-set 101", stdin_bytes=b"ok", qm="101")
     assert r_noconf.returncode == 0
+
+
+def test_pve_tags_get_extracts_only_tags(pve_env) -> None:
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    r, log = call_pve(
+        pve_env,
+        "pve-tags-get 101",
+        extra_env={"FAKE_PVE_TAGS": "docker;operational;tofu"},
+        qm="101",
+    )
+    assert r.returncode == 0
+    assert r.stdout == "docker;operational;tofu\n"
+    for leaked in ("cores:", "memory:", "net0:", "scsi0:"):
+        assert leaked not in r.stdout
+    assert "qm config 101" in log
+
+    r_empty, log_ct = call_pve(pve_env, "pve-tags-get 102", pct="102")
+    assert r_empty.returncode == 0 and r_empty.stdout == "" and "pct config 102" in log_ct
+
+    r_bad, _ = call_pve(pve_env, "pve-tags-get 5", qm="101")
+    assert r_bad.returncode != 0 and "invalid vmid" in r_bad.stderr
+    r_missing, _ = call_pve(pve_env, "pve-tags-get 999", qm="101")
+    assert r_missing.returncode != 0 and "no VM or container" in r_missing.stderr
+
+
+def test_pve_tags_set_modes_and_guardrails(pve_env) -> None:
+    # merge deduplicates, lowercases existing tags, and sorts deterministically.
+    r_merge, log_merge = call_pve(
+        pve_env,
+        "pve-tags-set 101 merge apps;docker",
+        extra_env={"FAKE_PVE_TAGS": "Docker;operational"},
+        qm="101",
+    )
+    assert r_merge.returncode == 0
+    assert "qm set 101 --tags=apps;docker;operational" in log_merge
+
+    # replace overwrites existing tags on LXC.
+    r_rep, log_rep = call_pve(
+        pve_env,
+        "pve-tags-set 102 replace lxc;manual;operational",
+        extra_env={"FAKE_PVE_TAGS": "oldtag"},
+        pct="102",
+    )
+    assert r_rep.returncode == 0
+    assert "pct set 102 --tags=lxc;manual;operational" in log_rep
+
+    # remove keeps remaining tags and deletes key when empty.
+    r_rm, log_rm = call_pve(
+        pve_env,
+        "pve-tags-set 101 remove apps",
+        extra_env={"FAKE_PVE_TAGS": "apps;docker"},
+        qm="101",
+    )
+    assert r_rm.returncode == 0 and "qm set 101 --tags=docker" in log_rm
+
+    r_clr, log_clr = call_pve(
+        pve_env,
+        "pve-tags-set 101 remove apps",
+        extra_env={"FAKE_PVE_TAGS": "apps"},
+        qm="101",
+    )
+    assert r_clr.returncode == 0 and "qm set 101 --delete tags" in log_clr
+
+    # Guardrails: invalid tag, trailing ';', bad mode, >12 tags, allowlist, readonly.
+    for cmd, msg in (
+        ("pve-tags-set 101 merge BadCase", "invalid tag"),
+        ("pve-tags-set 101 merge apps;", "trailing semicolon"),
+        ("pve-tags-set 101 append apps", "invalid tag mode"),
+        ("pve-tags-set 101 merge " + ";".join(f"t{i}" for i in range(13)), "too many tags"),
+        ("pve-tags-set 999 merge apps", "not in allowlist"),
+        ("pve-tags-set 101 merge", "usage"),
+    ):
+        r_bad, _ = call_pve(pve_env, cmd, qm="101")
+        assert r_bad.returncode != 0 and msg in r_bad.stderr, (cmd, r_bad.stderr)
+
+    (pve_env["conf"] / "mode").write_text("readonly\n")
+    r_ro, _ = call_pve(pve_env, "pve-tags-set 101 merge apps", qm="101")
+    assert r_ro.returncode != 0 and "readonly" in r_ro.stderr
 
 
 def _setup_bootstrap_env(env, tmp_path):

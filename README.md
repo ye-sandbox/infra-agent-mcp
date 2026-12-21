@@ -80,7 +80,7 @@ command="sudo -n /usr/local/bin/infra-agent-ctl",no-port-forwarding,no-X11-forwa
 
 `--readonly` also writes `/etc/infra-agent-ctl/mode` (see step 3).
 
-3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `stack-sync`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `journal-vacuum`, `pve-guest`, `pve-snapshot`, and `pve-notes-set`):
+3. Optional — enforce read-only mode at the remote host level (blocks `stack-apply`, `stack-sync`, `stack-bootstrap`, `unit-restart`, `docker-prune`, `journal-vacuum`, `pve-guest`, `pve-snapshot`, `pve-notes-set`, and `pve-tags-set`):
 
 ```bash
 echo readonly | sudo tee /etc/infra-agent-ctl/mode
@@ -131,7 +131,7 @@ See [`hosts.example.yaml`](hosts.example.yaml) for a complete template. Each hos
 | `allowed_containers` | List of Docker containers permitted for `service_logs` (`[]` = any container; `list_hosts` reports this as `containers_scope: "any"`) | `[]` |
 | `role` | Optional free-text label shown in `list_hosts` (informational, not used by policy) | `""` |
 | `tags` | Optional list of labels shown in `list_hosts` (informational, not used by policy) | `[]` |
-| `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action`, `pve_snapshot_action`, and `pve_notes_set`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
+| `allowed_vmids` | Proxmox VMIDs (100..999999999) permitted for `pve_guest_action`, `pve_snapshot_action`, `pve_notes_set`, and `pve_tags_set`; must also be listed in remote `/etc/infra-agent-ctl/vmids.conf` (rejected at load on `sensitive` hosts) | `[]` |
 | `restart_units` | List of systemd units permitted for `unit_restart` (rejected at load on `sensitive` hosts) | `[]` |
 | `maintenance_windows` | Optional list of 24h `HH:MM-HH:MM` windows (supports midnight wrap); outside these windows, mutations require `confirm=True` (rejected at load on `sensitive` hosts) | `[]` |
 | `timezone` | IANA timezone used to evaluate `maintenance_windows` | `America/Sao_Paulo` |
@@ -181,10 +181,11 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `service_triage` | Read-only | `host: str`, `verbose=False` | `triage [verbose]` |
 | `fleet_triage` | Read-only | `hosts: list[str] \| None = None`, `verbose=False` | `triage [verbose]` *(parallel across hosts)* |
 | `unit_status` | Read-only | `host`, `unit` | `unit-status` |
-| `pve_status` | Read-only | `host: str` | `pve-status` |
+| `pve_status` | Read-only | `host: str` | `pve-status` (includes fast `GUEST TAGS` summary from `/etc/pve/{qemu-server,lxc}/*.conf`) |
 | `pve_template_list` | Read-only | `host: str`, `storage: str = ""` | `pve-template-list [storage]` (VM templates via `qm` without `description`/`sshkeys`/`cipassword` + `pvesm list` `iso`/`vztmpl`/`images` separately) |
 | `pve_snapshot_list` | Read-only | `host: str`, `vmid: int` | `pve-snapshot-list` |
 | `pve_notes_get` | Read-only | `host: str`, `vmid: int` | `pve-notes-get` |
+| `pve_tags_get` | Read-only | `host: str`, `vmid: int` | `pve-tags-get` |
 | `host_network` | Read-only | `host: str`, `include_firewall=False` | `network-status [firewall]` |
 | `service_logs` | Read-only | `host`, `target`, `source="docker"\|"journal"`, `lines=50`, `since=""`, `errors_only=False`, `grep=""` | `docker-logs` / `journal` *(with optional remote filtering)* |
 | `stack_logs` | Read-only | `host`, `stack`, `lines=100`, `since=""`, `errors_only=False`, `grep=""` | `stack-logs` *(with optional remote filtering)* |
@@ -206,6 +207,7 @@ Add `infra-agent-mcp` to your MCP client configuration:
 | `pve_snapshot_action` | Destructive | `host`, `vmid`, `action="create"\|"rollback"\|"delete"`, `name`, `confirm=False` | `pve-snapshot` (`create`/`delete` require `agent-` prefix) |
 | `pve_snapshot_gc` | Destructive | `host`, `vmid`, `keep=3`, `confirm=False` | `pve-snapshot-gc` (prunes older `agent-*` snapshots keeping newest `1..50`; always requires `confirm=True`) |
 | `pve_notes_set` | Destructive | `host`, `vmid`, `notes: str`, `confirm=False` | `pve-notes-set` (`stdin`, max 16 KB, fails closed on secrets) |
+| `pve_tags_set` | Destructive | `host`, `vmid`, `tags: list[str]`, `mode="merge"\|"replace"\|"remove"`, `confirm=False` | `pve-tags-set` (flat lowercase tags, max 12 / 40 chars; `replace` and `tofu`-tagged guests require `confirm=True`) |
 | `unit_restart` | Destructive | `host`, `unit`, `confirm=False` | `unit-restart` |
 | `host_exec` | Destructive | `host`, `command`, `timeout_s=30`, `confirm=False`, `stack=""`, `tail_lines=0` | `host-exec` (bounded bash via `stdin` max 16 KB, timeout `1..180s`, optional `stack` dir and `tail_lines`, redacted output) |
 | `host_register` | Destructive | `name`, `ssh_host`, `tier="operational"`, `pve_host=""`, `pve_vmid=0`, `role=""` | Registers a newly provisioned VM/host in `hosts.generated.yaml` |

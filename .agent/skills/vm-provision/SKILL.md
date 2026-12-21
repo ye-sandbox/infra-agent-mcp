@@ -34,6 +34,7 @@ Translate the user's request into a `vms` entry in `iac/proxmox/terraform.tfvars
 | Local AI inference LXC (4B models via Ollama) | `ai` (`lxcs`) | `4–6` / `6144` / `32` | `2048` | `[11434]` (restrict to internal LAN / `hydra-llm-router`) |
 
 - Keep `ufw_enabled = true` unless the host sits behind a strict external firewall and the user explicitly asks to disable host-level `ufw`.
+- Keep `tags` flat lowercase (`operational` / `critical` / `sensitive`, runtime like `docker` / `linux` / `db`, 1–2 workload names); `vms.tf`/`lxcs.tf` automatically add `tofu` and `profile-<profile>` (and `lxc` for containers). `tags` intentionally stays outside `ignore_changes` so `terraform.tfvars` remains the source of truth.
 - Add `extra_packages` only when the workload explicitly needs host-level packages (e.g., `["postgresql-client", "jq"]`).
 - Ensure `admin_ssh_public_keys` contains the operator's public key so post-provision SSH works immediately.
 

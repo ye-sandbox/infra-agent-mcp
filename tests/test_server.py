@@ -309,18 +309,19 @@ def test_annotations_and_instructions() -> None:
     read_only = (
         "list_hosts", "host_vitals", "os_updates", "service_triage", "service_logs",
         "unit_status", "stack_logs", "stack_plan", "stack_updates", "pve_status",
-        "pve_template_list", "pve_snapshot_list", "pve_notes_get", "host_network",
+        "pve_template_list", "pve_snapshot_list", "pve_notes_get", "pve_tags_get", "host_network",
     )
     for name in read_only:
         assert tools[name].annotations.readOnlyHint is True
     for name in (
         "stack_apply", "stack_bootstrap", "stack_sync", "unit_restart", "pve_guest_action",
-        "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "docker_prune",
+        "pve_snapshot_action", "pve_snapshot_gc", "pve_notes_set", "pve_tags_set", "docker_prune",
         "journal_vacuum", "os_security_upgrade", "self_update",
     ):
         a = tools[name].annotations
         assert a.readOnlyHint is False and a.destructiveHint is True and a.idempotentHint is False
     assert "list_hosts" in server.mcp.instructions
+    assert "Proxmox tags" in server.mcp.instructions
 
 
 def test_log_truncation_keeps_tail(ssh, monkeypatch) -> None:
@@ -466,6 +467,32 @@ def test_pve_notes_set_stdin_and_policy(ssh) -> None:
     with pytest.raises(PolicyError, match="sensitive"):
         run(server.pve_notes_set("vault", 101, notes, confirm=True))
     assert len(ssh["calls"]) == before
+
+
+def test_pve_tags_get_and_set(ssh, monkeypatch) -> None:
+    ssh["proc"] = FakeProc(b"docker;operational\n")
+    out = run(server.pve_tags_get("worker", 101))
+    assert ssh["calls"][-1][-1] == "pve-tags-get 101"
+    assert out == "docker;operational"
+    # Read-only: allowed on sensitive hosts.
+    run(server.pve_tags_get("vault", 101))
+    assert ssh["calls"][-1][-1] == "pve-tags-get 101"
+
+    # Standard (facilitator) mode dispatches directly without extra pre-check.
+    monkeypatch.setenv("INFRA_AGENT_MODE", "standard")
+    run(server.pve_tags_set("worker", 101, ["apps", "docker"]))
+    assert ssh["calls"][-1][-1] == "pve-tags-set 101 merge apps;docker"
+
+    # Supervised mode reads current tags and fails closed with CHANGE_REQUEST on tofu guests.
+    monkeypatch.setenv("INFRA_AGENT_MODE", "supervised")
+    ssh["proc"] = FakeProc(b"docker;operational;tofu\n")
+    with pytest.raises(PolicyError, match="tofu"):
+        run(server.pve_tags_set("worker", 101, ["apps"], confirm=False))
+    assert ssh["calls"][-1][-1] == "pve-tags-get 101"
+
+    # Confirmed update skips pre-check and dispatches directly.
+    run(server.pve_tags_set("worker", 101, ["apps", "docker"], mode="replace", confirm=True))
+    assert ssh["calls"][-1][-1] == "pve-tags-set 101 replace apps;docker"
 
 
 def test_list_hosts_exposes_allowed_stack_roots(ssh) -> None:
